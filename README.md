@@ -6,6 +6,16 @@
 
 ---
 
+## 🎥 Live Demo (Galaxy A36)
+
+<p align="center">
+  <img src="./promo/GetBackToWork_v1.0.4_demo.gif" width="280" alt="GetBackToWork Minimalist Launcher, Shield & Anti-Uninstall Demo" />
+</p>
+
+*Minimalist Home (`WORK` badge support) → Focus Mode → System Shield (`All Armed`) → Opening Settings App Info triggers instant **`Cannot Be Uninstalled`** protection.*
+
+---
+
 ## ✨ Key Features
 
 - **Minimalist Phone Homescreen (`CATEGORY_HOME`):** Unified typography-first launcher for both normal usage and active Focus / Cold Turkey locks — includes Work Profile dropdown access, **Editable & Reorderable Pinned Essentials**, custom app renaming (e.g. `YouTube` → `Lectures`), auto-toggle off Minimalist Mode when Focus ends, and a `<1h/day` live budget bar.
@@ -62,12 +72,16 @@ app/src/main/java/com/getbacktowork/app/
 
 ## 🚀 Installation (Latest APK or Build from Source)
 
-### Option 1: Download Prebuilt APK (Releases)
+### Option 1: Auto-Update via Obtainium (Recommended)
+1. Install [Obtainium](https://github.com/ImranR98/Obtainium) on Android.
+2. Add App → paste **`https://github.com/likithmanoj/GetBackToWork`** so new GitHub APK releases update automatically.
+
+### Option 2: Download Prebuilt APK (Releases)
 1. Download **`GetBackToWork.apk`** from [GitHub Releases](../../releases).
 2. Install on Android.
 3. **Android 13+ Sideload Note:** When enabling Accessibility Service for a sideloaded APK, Android may show *"Restricted setting"*. Open **Settings → Apps → GetBackToWork → ⋮ (top right) → Allow restricted settings**, then enable Accessibility in **System Shield**.
 
-### Option 2: Build & Run Locally
+### Option 3: Build & Run Locally
 ```bash
 ./gradlew test assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk

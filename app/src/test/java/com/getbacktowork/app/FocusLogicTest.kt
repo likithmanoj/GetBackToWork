@@ -1495,7 +1495,25 @@ class FocusLogicTest {
         assertFalse(manager.isAntiUninstallGuardEnabled())
         assertTrue(manager.setAntiUninstallGuardEnabled(true))
 
-        // Samsung/Android Settings -> App Info for GetBackToWork must trigger immediately
+        // Samsung/Android Settings -> App Info (including InstalledAppDetailsTop + FallbackHome edge case & One UI Accessibility toggle) must trigger immediately
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.applications.InstalledAppDetailsTop",
+                headerAndBodyText = "App info GetBackToWork Open Uninstall Force stop",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = true
+            )
+        )
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.SubSettings",
+                headerAndBodyText = "GetBackToWork GetBackToWork shortcut GetBackToWork requires Accessibility Service",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false
+            )
+        )
         assertTrue(
             AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
                 className = "com.android.settings.SubSettings",

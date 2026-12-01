@@ -5,6 +5,7 @@
 *.jks
 *.keystore
 *.p12
+promo/*.mp4
 
 # Local machine SDK & signing config
 local.properties

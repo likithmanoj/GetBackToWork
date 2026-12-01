@@ -325,26 +325,17 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 return mentionsSelf && hasVendingUninstallPrompt
             }
 
-            if (isLauncherPkg) {
-                return mentionsSelf && (
-                    lowerText.contains("uninstall getbacktowork") ||
-                        lowerText.contains("uninstall \"getbacktowork\"") ||
-                        ((lowerText.contains("uninstall") ||
-                            lowerText.contains("deactivate") ||
-                            lowerText.contains("delete this app") ||
-                            lowerText.contains("remove this app")) && lowerText.contains("cancel"))
-                    )
-            }
-
             if (isSettingsPkg) {
                 if (lowerClass.contains("settingshomepageactivity")) return false
 
-                if (lowerClass.contains("deviceadmin") ||
-                    (lowerText.contains("device admin") &&
-                        (lowerText.contains("activate") || lowerText.contains("deactivate")) &&
-                        !lowerText.contains("deactivate and uninstall") &&
-                        !lowerText.contains("deactivate & uninstall") &&
-                        !lowerText.contains("is a device admin app"))
+                if (!lowerClass.contains("installedappdetails") &&
+                    !lowerText.contains("force stop") &&
+                    (lowerClass.contains("deviceadmin") ||
+                        (lowerText.contains("device admin") &&
+                            (lowerText.contains("activate") || lowerText.contains("deactivate")) &&
+                            !lowerText.contains("deactivate and uninstall") &&
+                            !lowerText.contains("deactivate & uninstall") &&
+                            !lowerText.contains("is a device admin app")))
                 ) {
                     if (!mentionsSelf) return false
                     // Allow initial activation ("Activate") when Device Admin is not yet armed; block any deactivation or active-admin tamper.
@@ -378,6 +369,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     lowerText.contains("deactivate") ||
                     lowerText.contains("device admin") ||
                     lowerText.contains("use getbacktowork") ||
+                    lowerText.contains("getbacktowork shortcut") ||
+                    lowerText.contains("accessibility service") ||
                     lowerText.contains("installed apps") ||
                     lowerText.contains("installed services") ||
                     lowerText.contains("downloaded services")
@@ -386,6 +379,17 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         !isAppInfoOrTamperScreen &&
                         (lowerText.contains("battery usage") || lowerText.contains("allow restricted settings"))
                 return (isAppInfoClass || isAppInfoOrTamperScreen) && !isPermittedSubscreenOnly
+            }
+
+            if (isLauncherPkg) {
+                return mentionsSelf && (
+                    lowerText.contains("uninstall getbacktowork") ||
+                        lowerText.contains("uninstall \"getbacktowork\"") ||
+                        ((lowerText.contains("uninstall") ||
+                            lowerText.contains("deactivate") ||
+                            lowerText.contains("delete this app") ||
+                            lowerText.contains("remove this app")) && lowerText.contains("cancel"))
+                    )
             }
 
             return false
@@ -2656,9 +2660,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         isVendingPkg: Boolean
     ): Boolean {
         val eventTitle = event.text.joinToString(" ") { it?.toString().orEmpty() }
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            Log.i(TAG, "GUARD_WINDOW: pkg=$packageName cls=$effectiveClassName title=${eventTitle.take(60)}")
-        }
         if (checkUninstallProtectionWindow(
                 packageName = packageName,
                 className = effectiveClassName,
@@ -2990,6 +2991,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     }
 
     private fun isLauncher(pkg: String): Boolean {
+        if (isSystemSettingsPackage(pkg) || pkg == applicationContext.packageName) return false
         if (launcherPackages.contains(pkg)) return true
 
         if (launcherPackages.isEmpty()) {
@@ -3006,7 +3008,12 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             val pm = packageManager
             val resolveInfos = pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
             for (info in resolveInfos) {
-                launcherPackages.add(info.activityInfo.packageName)
+                val pkg = info.activityInfo?.packageName ?: continue
+                val actName = info.activityInfo?.name.orEmpty()
+                // Settings declares FallbackHome under CATEGORY_HOME on AOSP/Samsung; never classify Settings as a launcher.
+                if (!isSystemSettingsPackage(pkg) && !actName.endsWith("FallbackHome")) {
+                    launcherPackages.add(pkg)
+                }
             }
         } catch (e: Exception) {
             launcherPackages.add("com.google.android.apps.nexuslauncher")
