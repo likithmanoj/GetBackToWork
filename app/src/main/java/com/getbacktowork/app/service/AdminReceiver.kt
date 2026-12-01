@@ -22,10 +22,18 @@ class AdminReceiver : DeviceAdminReceiver() {
 
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
         val sessionManager = FocusSessionManager.getInstance(context)
-        return if (sessionManager.isSessionActive()) {
-            "CAUTION: A focus session is currently in progress! Deactivating Device Admin breaks your commitment to GetBackToWork."
-        } else {
-            "Disabling Device Admin will remove Anti-Uninstall protection for GetBackToWork."
+        sessionManager.recordShieldDiagnostic(
+            "ADMIN_DEACTIVATE",
+            context.packageName,
+            "Attempted to deactivate Device Admin"
+        )
+        return when {
+            sessionManager.shouldBlockApps() ->
+                "ERROR: GetBackToWork cannot be uninstalled or disabled while Focus / Cold Turkey is active!"
+            sessionManager.isAntiUninstallGuardEnabled() ->
+                "ERROR: GetBackToWork cannot be uninstalled while Anti-Uninstall Protection is active!"
+            else ->
+                "Disabling Device Admin will remove Anti-Uninstall protection for GetBackToWork."
         }
     }
 

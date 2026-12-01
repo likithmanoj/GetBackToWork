@@ -1,10 +1,13 @@
 package com.getbacktowork.app.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -65,6 +68,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -106,13 +111,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.getbacktowork.app.data.AppInfo
 import com.getbacktowork.app.data.AppRepository
+import com.getbacktowork.app.data.CalendarHolidayCandidate
+import com.getbacktowork.app.data.CalendarHolidayHelper
 import com.getbacktowork.app.data.FocusSessionManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.getbacktowork.app.ui.components.LauncherWallpaperDialog
 import com.getbacktowork.app.ui.launcher.LauncherWallpaperStore
 import com.getbacktowork.app.ui.launcher.MinimalistHomeActivity
 import com.getbacktowork.app.ui.launcher.PinnedEssentialsEditorDialog
 import com.getbacktowork.app.ui.launcher.resolveDefaultEssentialApps
-import com.getbacktowork.app.ui.overlay.BlockingOverlayActivity
 import com.getbacktowork.app.ui.overlay.EmergencyPassDialog
 import com.getbacktowork.app.ui.theme.BrandPrimary
 import com.getbacktowork.app.ui.theme.ClockDisplayText
@@ -173,8 +181,9 @@ fun TimerScreen(
     val launcherWallpaperState by sessionManager.launcherWallpaperStateFlow.collectAsState()
     val diaryEntries by sessionManager.diaryEntriesFlow.collectAsState()
     val dailyGoal by sessionManager.dailyScreenGoalFlow.collectAsState()
+    val dailyReelsGoal by sessionManager.dailyReelsGoalFlow.collectAsState()
 
-    val advice = remember(diaryEntries, dailyGoal, ultraFocusState.isEnabled, sessionState.isActive) {
+    val advice = remember(diaryEntries, dailyGoal, dailyReelsGoal, ultraFocusState.isEnabled, sessionState.isActive) {
         sessionManager.getDailyCoachAdvice()
     }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -745,8 +754,10 @@ fun TimerScreen(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     sessionManager.startSession(selectedMinutes, strictMode)
-                                    val intent = Intent(context, BlockingOverlayActivity::class.java).apply {
-                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                    val intent = Intent(context, MinimalistHomeActivity::class.java).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                            Intent.FLAG_ACTIVITY_CLEAR_TOP
                                     }
                                     context.startActivity(intent)
                                 },
@@ -857,8 +868,10 @@ fun TimerScreen(
                                 Button(
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val intent = Intent(context, BlockingOverlayActivity::class.java).apply {
-                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                        val intent = Intent(context, MinimalistHomeActivity::class.java).apply {
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                                Intent.FLAG_ACTIVITY_CLEAR_TOP
                                         }
                                         context.startActivity(intent)
                                     },
@@ -1318,6 +1331,29 @@ private fun HolidayDashboard(
     sessionManager: FocusSessionManager,
     holidayState: FocusSessionManager.HolidayState
 ) {
+    val context = LocalContext.current
+    var hasCalendarPerm by remember { mutableStateOf(CalendarHolidayHelper.hasCalendarPermission(context)) }
+    var calendarHolidays by remember { mutableStateOf<List<CalendarHolidayCandidate>>(emptyList()) }
+    var hasScannedCalendar by remember { mutableStateOf(false) }
+
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCalendarPerm = granted
+        if (!granted) {
+            Toast.makeText(context, "Calendar permission needed to check Google Holidays locally.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(hasCalendarPerm, holidayState.isMasterEnabled) {
+        if (hasCalendarPerm) {
+            calendarHolidays = withContext(Dispatchers.IO) {
+                CalendarHolidayHelper.fetchUpcomingCalendarHolidays(context)
+            }
+            hasScannedCalendar = true
+        }
+    }
+
     val dayNames = listOf("S", "M", "T", "W", "T", "F", "S")
     val calDays = listOf(
         Calendar.SUNDAY,
@@ -1359,9 +1395,10 @@ private fun HolidayDashboard(
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = when {
-                            !holidayState.isMasterEnabled -> "Off — zero interruptions on your days off"
-                            holidayState.isHolidayActiveToday -> "Active today · Gentle leisure guardrails on"
-                            else -> "Standby · Active on scheduled days"
+                            !holidayState.isMasterEnabled -> "Off — plan future days off at least 1 day before"
+                            holidayState.isHolidayActiveToday -> "Active today · Distraction caps relaxed"
+                            holidayState.isManualHolidayEnabled -> "Standby · ${holidayState.tomorrowDate} planned as holiday"
+                            else -> "Standby · Plan holidays at least 1 day in advance"
                         },
                         color = if (holidayState.isHolidayActiveToday) EmeraldMint else TextSecondary,
                         fontSize = 12.sp
@@ -1370,7 +1407,16 @@ private fun HolidayDashboard(
                 Spacer(modifier = Modifier.width(10.dp))
                 Switch(
                     checked = holidayState.isMasterEnabled,
-                    onCheckedChange = { sessionManager.setHolidayMasterEnabled(it) },
+                    onCheckedChange = { enabled ->
+                        sessionManager.setHolidayMasterEnabled(enabled)
+                        if (enabled) {
+                            Toast.makeText(
+                                context,
+                                "Holiday Mode enabled. New holiday plans start tomorrow+ (no same-day escape).",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = InkOnLight,
                         checkedTrackColor = EmeraldMint,
@@ -1391,12 +1437,29 @@ private fun HolidayDashboard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Active Today", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("Manual override for days off or leave", color = TextSecondary, fontSize = 11.sp)
+                        Text(
+                            text = "Plan Tomorrow (${holidayState.tomorrowDate})",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Fixed at least 1 day before (cannot toggle today on impulse)",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
                     }
                     Switch(
                         checked = holidayState.isManualHolidayEnabled,
-                        onCheckedChange = { sessionManager.setHolidayManualEnabled(it) },
+                        onCheckedChange = { checked ->
+                            sessionManager.setHolidayManualEnabled(checked)
+                            Toast.makeText(
+                                context,
+                                if (checked) "Holiday fixed for tomorrow (${holidayState.tomorrowDate})"
+                                else "Tomorrow's holiday removed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = InkOnLight,
                             checkedTrackColor = EmeraldMint,
@@ -1420,7 +1483,7 @@ private fun HolidayDashboard(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Weekly Schedule", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            Text("Runs automatically on selected days", color = TextSecondary, fontSize = 11.sp)
+                            Text("Auto-runs on planned days (edits take effect tomorrow+)", color = TextSecondary, fontSize = 11.sp)
                         }
                         Switch(
                             checked = holidayState.isAutoScheduleEnabled,
@@ -1457,6 +1520,104 @@ private fun HolidayDashboard(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(HairlineBorder))
+
+                // Google Calendar / Local Holidays Checker (100% offline CalendarContract)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Google Calendar Holidays", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("Reads synced phone calendars locally to plan holidays a day ahead", color = TextSecondary, fontSize = 11.sp)
+                        }
+                        if (hasCalendarPerm && calendarHolidays.isNotEmpty()) {
+                            Text(
+                                text = "Plan All",
+                                color = EmeraldMint,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DarkSurfaceVariant)
+                                    .clickable {
+                                        var added = 0
+                                        for (h in calendarHolidays) {
+                                            if (sessionManager.scheduleHolidayDate(h.date)) added++
+                                        }
+                                        Toast.makeText(context, "Planned $added upcoming calendar holidays", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    if (!hasCalendarPerm) {
+                        OutlinedButton(
+                            onClick = { calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR) },
+                            modifier = Modifier.fillMaxWidth().height(40.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(0.75.dp, HairlineBorder)
+                        ) {
+                            Text("Check Synced Calendar Holidays", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    } else if (hasScannedCalendar && calendarHolidays.isEmpty()) {
+                        Text(
+                            text = "No upcoming public/holiday events found in the next 3 weeks.",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                    } else {
+                        calendarHolidays.take(5).forEach { candidate ->
+                            val isPlanned = holidayState.plannedHolidayDates.contains(candidate.date)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(DarkSurfaceVariant)
+                                    .clickable {
+                                        if (isPlanned) {
+                                            sessionManager.unscheduleHolidayDate(candidate.date)
+                                        } else {
+                                            sessionManager.scheduleHolidayDate(candidate.date)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${candidate.date} · ${candidate.title}",
+                                        color = TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = candidate.calendarName,
+                                        color = TextMuted,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                Text(
+                                    text = if (isPlanned) "PLANNED" else "+ PLAN",
+                                    style = MicroLabelText,
+                                    color = if (isPlanned) EmeraldMint else IvoryAction
+                                )
                             }
                         }
                     }
@@ -1656,10 +1817,109 @@ fun TravelDashboard(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var selectedHours by remember { mutableIntStateOf(if (travelState.durationHours > 0) travelState.durationHours else 2) }
+    var showConfirmTravelDialog by remember { mutableStateOf(false) }
+    var travelRouteDraft by remember { mutableStateOf("") }
+    var travelWaitSeconds by remember { mutableIntStateOf(15) }
     val isTravelActive = travelState.isTravelActive
     val isBlockedBySession = sessionState.isActive
     val isBlockedByUltra = ultraFocusState.isEnabled
     val isActivationBlocked = isBlockedBySession || isBlockedByUltra
+
+    LaunchedEffect(showConfirmTravelDialog) {
+        if (showConfirmTravelDialog) {
+            travelWaitSeconds = 15
+            while (travelWaitSeconds > 0) {
+                delay(1000L)
+                travelWaitSeconds--
+            }
+        }
+    }
+
+    if (showConfirmTravelDialog) {
+        Dialog(
+            onDismissRequest = { showConfirmTravelDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .border(0.75.dp, HairlineBorder, RoundedCornerShape(22.dp)),
+                color = DarkSurface
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "Confirm Genuine Travel",
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Travel Mode lifts all app, website, and Reels limits for ${selectedHours}h. Take 15s to confirm you are genuinely commuting or traveling.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = travelRouteDraft,
+                        onValueChange = { travelRouteDraft = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        placeholder = { Text("Destination / mode (e.g. Airport, Train)", color = TextMuted, fontSize = 12.sp) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = DarkSurfaceVariant,
+                            unfocusedContainerColor = DarkSurfaceVariant,
+                            focusedBorderColor = TextMuted,
+                            unfocusedBorderColor = HairlineBorder,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = {
+                            val activated = sessionManager.activateTravelMode(selectedHours, travelRouteDraft)
+                            showConfirmTravelDialog = false
+                            if (!activated) {
+                                Toast.makeText(
+                                    context,
+                                    if (isBlockedByUltra) "Blocked during 24h Cold Turkey." else "Cannot activate during Focus session.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                travelRouteDraft = ""
+                            }
+                        },
+                        enabled = travelWaitSeconds == 0,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SkyCyan,
+                            disabledContainerColor = DarkSurfaceVariant
+                        ),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            text = if (travelWaitSeconds > 0) "Verify in ${travelWaitSeconds}s..." else "Confirm & Enable Travel Mode",
+                            color = if (travelWaitSeconds == 0) InkOnLight else TextMuted,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(
+                        onClick = { showConfirmTravelDialog = false },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Cancel", color = TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+    }
 
     LaunchedEffect(isTravelActive, lifecycleOwner) {
         if (isTravelActive) {
@@ -1750,8 +2010,17 @@ fun TravelDashboard(
 
             val travelReels = remember(travelState, sessionState) { sessionManager.getTravelReelsScrolled() }
             val travelMins = remember(travelState, sessionState) { sessionManager.getTravelScreenMinutesUsed() }
+            if (travelState.destinationNote.isNotBlank()) {
+                Text(
+                    text = "Trip: ${travelState.destinationNote}",
+                    color = SkyCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+            }
             Text(
-                text = "Travel Reels: $travelReels · Screen: ${travelMins}m · Gentle outdoor reminder triggers at 30m / 25 Reels.",
+                text = "Unlimited · No app, site, or Reels limits enforced during Travel (Logged: $travelReels Reels · ${travelMins}m).",
                 color = TextSecondary,
                 fontSize = 11.sp,
                 textAlign = TextAlign.Center,
@@ -1823,16 +2092,7 @@ fun TravelDashboard(
             }
 
             Button(
-                onClick = {
-                    val activated = sessionManager.activateTravelMode(selectedHours)
-                    if (!activated) {
-                        Toast.makeText(
-                            context,
-                            if (isBlockedByUltra) "Blocked during 24h Cold Turkey." else "Cannot activate during Focus session.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                },
+                onClick = { showConfirmTravelDialog = true },
                 enabled = !isActivationBlocked,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2233,8 +2493,10 @@ private fun UltraFocusDashboard(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     sessionManager.startUltraFocusNow(selectedCommitHours)
-                    val intent = Intent(context, BlockingOverlayActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    val intent = Intent(context, MinimalistHomeActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
                     }
                     context.startActivity(intent)
                 },
@@ -2489,7 +2751,13 @@ private fun isGetBackToWorkHomeDefault(context: Context): Boolean {
 
 @Composable
 private fun AutoFocusSchedulesCard(sessionManager: FocusSessionManager) {
+    val context = LocalContext.current
     val schedule by sessionManager.scheduleConfigFlow.collectAsState()
+    val warnScheduleLocked: (Boolean) -> Unit = { updated ->
+        if (!updated) {
+            Toast.makeText(context, "Active schedule cannot be disabled or shortened while locked.", Toast.LENGTH_SHORT).show()
+        }
+    }
     val workPresets = listOf(
         Triple("08–12", 8 * 60, 12 * 60),
         Triple("09–17", 9 * 60, 17 * 60),
@@ -2544,7 +2812,7 @@ private fun AutoFocusSchedulesCard(sessionManager: FocusSessionManager) {
             }
             Switch(
                 checked = schedule.workEnabled,
-                onCheckedChange = { sessionManager.setWorkSchedule(enabled = it) },
+                onCheckedChange = { warnScheduleLocked(sessionManager.setWorkSchedule(enabled = it)) },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = InkOnLight,
                     checkedTrackColor = IvoryAction,
@@ -2564,7 +2832,7 @@ private fun AutoFocusSchedulesCard(sessionManager: FocusSessionManager) {
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (selected) IvoryAction else DarkSurfaceVariant)
-                            .clickable { sessionManager.setWorkSchedule(true, sMin, eMin, schedule.workDays) }
+                            .clickable { warnScheduleLocked(sessionManager.setWorkSchedule(true, sMin, eMin, schedule.workDays)) }
                             .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -2589,7 +2857,7 @@ private fun AutoFocusSchedulesCard(sessionManager: FocusSessionManager) {
                             .clickable {
                                 val next = schedule.workDays.toMutableSet()
                                 if (active) next.remove(calDay) else next.add(calDay)
-                                sessionManager.setWorkSchedule(true, days = next)
+                                warnScheduleLocked(sessionManager.setWorkSchedule(true, days = next))
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -2620,7 +2888,7 @@ private fun AutoFocusSchedulesCard(sessionManager: FocusSessionManager) {
             }
             Switch(
                 checked = schedule.sleepEnabled,
-                onCheckedChange = { sessionManager.setSleepSchedule(enabled = it) },
+                onCheckedChange = { warnScheduleLocked(sessionManager.setSleepSchedule(enabled = it)) },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = InkOnLight,
                     checkedTrackColor = EmeraldMint,
@@ -2640,7 +2908,7 @@ private fun AutoFocusSchedulesCard(sessionManager: FocusSessionManager) {
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (selected) EmeraldMint else DarkSurfaceVariant)
-                            .clickable { sessionManager.setSleepSchedule(true, sMin, eMin) }
+                            .clickable { warnScheduleLocked(sessionManager.setSleepSchedule(true, sMin, eMin)) }
                             .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center
                     ) {

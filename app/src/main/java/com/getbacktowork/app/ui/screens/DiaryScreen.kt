@@ -89,6 +89,7 @@ fun DiaryScreen(
     val context = LocalContext.current
     val entries by sessionManager.diaryEntriesFlow.collectAsState()
     val dailyGoal by sessionManager.dailyScreenGoalFlow.collectAsState()
+    val dailyReelsGoal by sessionManager.dailyReelsGoalFlow.collectAsState()
     val dailyReminderEnabled by sessionManager.dailyGoalReminderFlow.collectAsState()
     val reelsOverlayEnabled by sessionManager.reelsOverlayEnabledFlow.collectAsState()
     val ultraFocusState by sessionManager.ultraFocusStateFlow.collectAsState()
@@ -109,7 +110,7 @@ fun DiaryScreen(
     var goal1 by remember(lifeGoals) { mutableStateOf(lifeGoals.getOrElse(0) { "" }) }
     var goal2 by remember(lifeGoals) { mutableStateOf(lifeGoals.getOrElse(1) { "" }) }
     var goal3 by remember(lifeGoals) { mutableStateOf(lifeGoals.getOrElse(2) { "" }) }
-    val advice = remember(entries, dailyGoal, ultraFocusState.isEnabled, sessionState.isActive) {
+    val advice = remember(entries, dailyGoal, dailyReelsGoal, ultraFocusState.isEnabled, sessionState.isActive) {
         sessionManager.getDailyCoachAdvice()
     }
     val totalFocusedMins = remember(entries) { sessionManager.getTotalFocusedMinutes() }
@@ -506,6 +507,35 @@ fun DiaryScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(text = "DAILY REELS REMINDER CAP", style = SectionHeaderLabel)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                for (reelsCap in listOf(10, 20, 30, 50)) {
+                    val isSelected = dailyReelsGoal == reelsCap
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) IvoryAction else DarkSurfaceVariant)
+                            .clickable { sessionManager.setDailyReelsGoalCount(reelsCap) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${reelsCap} Reels",
+                            color = if (isSelected) InkOnLight else TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             if (advice.level == FocusSessionManager.AdviceLevel.LOCK_RECOMMENDED && !sessionState.isActive && !ultraFocusState.isEnabled) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
@@ -580,7 +610,7 @@ fun DiaryScreen(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = "Reminds you when total screen time hits ${dailyGoal}m.",
+                        text = "Reminds you when screen time hits ${dailyGoal}m or Reels hit ${dailyReelsGoal} in No Mode.",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )

@@ -102,6 +102,10 @@ fun WhitelistScreen(
     val appTodayUsage by sessionManager.appTodayUsageFlow.collectAsState()
     val customAppNames by sessionManager.customAppNamesFlow.collectAsState()
     val cooldownPackages by sessionManager.cooldownPackagesFlow.collectAsState()
+    val blockedDomains by sessionManager.blockedDomainsFlow.collectAsState()
+    val normalModeCapMins by sessionManager.normalModeAppCapMinutesFlow.collectAsState()
+    val holidayState by sessionManager.holidayStateFlow.collectAsState()
+    val travelState by sessionManager.travelStateFlow.collectAsState()
     val defaultDialer = sessionManager.getDefaultDialerPackage()
     val isLocked = (sessionState.isActive && sessionState.isStrictMode) || ultraFocusState.isEnabled
 
@@ -291,6 +295,59 @@ fun WhitelistScreen(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
+            }
+        }
+
+        val detectedDistractions = remember(resolvedApps, blockedDomains, allowedPackages, normalModeCapMins, holidayState.isHolidayActiveToday, travelState.isTravelActive) {
+            sessionManager.getDetectedDistractionAppsOnDevice(resolvedApps.map { it.packageName to it.appName })
+        }
+        if (detectedDistractions.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(DarkSurface)
+                    .border(0.75.dp, HairlineBorder, RoundedCornerShape(14.dp))
+                    .padding(12.dp)
+            ) {
+                Text(
+                    text = "PRE-DECIDED FOCUS SHIELD (${detectedDistractions.size} FOUND)",
+                    style = SectionHeaderLabel,
+                    color = BrandPrimary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Because GetBackToWork minimizes distractions, installed social/streaming apps stay blocked in Focus & Ultra, synced with Blocked Websites & capped (${normalModeCapMins}m/day) in Normal Mode, and relaxed in Holiday/Travel.",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(detectedDistractions, key = { it.packageName }) { item ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(DarkSurfaceVariant)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = item.appName,
+                                color = TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = item.statusLabel,
+                                color = if (item.isHardBlocked) SignalCoral else EmeraldMint,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
             }
         }
 

@@ -34,6 +34,10 @@ class ReelsFloatingCounterOverlay(private val context: Context) {
     private var labelTextView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var isAdded = false
+    private var lastPrimaryText: String? = null
+    private var lastBadgeLabel: String? = null
+    private var lastNearLimit: Boolean? = null
+    private val pendingHideRunnable = Runnable { hideInternal() }
 
     fun show(count: Int, limit: Int, modeLabel: String) {
         val primary = if (limit > 0) "$count/$limit" else "$count"
@@ -51,6 +55,7 @@ class ReelsFloatingCounterOverlay(private val context: Context) {
 
     private fun showInternal(primaryText: String, badgeLabel: String, nearLimit: Boolean) {
         mainHandler.post {
+            mainHandler.removeCallbacks(pendingHideRunnable)
             if (!Settings.canDrawOverlays(context) || windowManager == null) {
                 hideInternal()
                 return@post
@@ -71,14 +76,29 @@ class ReelsFloatingCounterOverlay(private val context: Context) {
         }
     }
 
+    /** Hides immediately (used when switching apps, turning screen off, or locking Focus). */
     fun hide() {
         mainHandler.post {
+            mainHandler.removeCallbacks(pendingHideRunnable)
             hideInternal()
+        }
+    }
+
+    /**
+     * Delays hiding briefly so transient Accessibility tree updates inside Reels/Shorts
+     * don't tear down and re-add the overlay pill (eliminates flicker/blinking).
+     */
+    fun hideDelayed(delayMs: Long = 1600L) {
+        mainHandler.post {
+            if (!isAdded) return@post
+            mainHandler.removeCallbacks(pendingHideRunnable)
+            mainHandler.postDelayed(pendingHideRunnable, delayMs.coerceAtLeast(300L))
         }
     }
 
     fun destroy() {
         mainHandler.post {
+            mainHandler.removeCallbacks(pendingHideRunnable)
             hideInternal()
             containerView = null
             dotView = null
@@ -97,6 +117,9 @@ class ReelsFloatingCounterOverlay(private val context: Context) {
             }
         }
         isAdded = false
+        lastPrimaryText = null
+        lastBadgeLabel = null
+        lastNearLimit = null
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -155,6 +178,7 @@ class ReelsFloatingCounterOverlay(private val context: Context) {
             background = pillBackground
             setPadding(dp(12), dp(7), dp(12), dp(7))
             elevation = dp(6).toFloat()
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(dot)
             addView(countTv)
             addView(labelTv)
@@ -218,17 +242,26 @@ class ReelsFloatingCounterOverlay(private val context: Context) {
     }
 
     private fun updateContent(primaryText: String, badgeLabel: String, nearLimit: Boolean) {
-        val dotColor = if (nearLimit) "#FFFB7185" else "#FF34D399"
-        val dotDrawable = dotView?.background as? GradientDrawable
-        dotDrawable?.setColor(Color.parseColor(dotColor))
+        if (nearLimit != lastNearLimit) {
+            val dotColor = if (nearLimit) "#FFFB7185" else "#FF34D399"
+            val dotDrawable = dotView?.background as? GradientDrawable
+            dotDrawable?.setColor(Color.parseColor(dotColor))
 
-        val pillDrawable = containerView?.background as? GradientDrawable
-        pillDrawable?.setStroke(
-            (context.resources.displayMetrics.density * 1f).toInt().coerceAtLeast(1),
-            Color.parseColor(if (nearLimit) "#66FB7185" else "#3DFFFFFF")
-        )
+            val pillDrawable = containerView?.background as? GradientDrawable
+            pillDrawable?.setStroke(
+                (context.resources.displayMetrics.density * 1f).toInt().coerceAtLeast(1),
+                Color.parseColor(if (nearLimit) "#66FB7185" else "#3DFFFFFF")
+            )
+            lastNearLimit = nearLimit
+        }
 
-        countTextView?.text = primaryText
-        labelTextView?.text = badgeLabel
+        if (primaryText != lastPrimaryText) {
+            countTextView?.text = primaryText
+            lastPrimaryText = primaryText
+        }
+        if (badgeLabel != lastBadgeLabel) {
+            labelTextView?.text = badgeLabel
+            lastBadgeLabel = badgeLabel
+        }
     }
 }

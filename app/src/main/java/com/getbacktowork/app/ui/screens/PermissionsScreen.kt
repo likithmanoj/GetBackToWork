@@ -124,12 +124,17 @@ fun PermissionsScreen(
 
     val blockIncognito by sessionManager.blockIncognitoFlow.collectAsState()
     val adultFilter by sessionManager.adultFilterFlow.collectAsState()
+    val autoPauseBanking by sessionManager.autoPauseShieldBankingFlow.collectAsState()
     val blockShortsInFocus by sessionManager.blockShortsInFocusFlow.collectAsState()
+    val blockShortsAlways by sessionManager.blockShortsAlwaysFlow.collectAsState()
+    val alwaysEnforceSurgicalFeeds by sessionManager.alwaysEnforceSurgicalFeedsFlow.collectAsState()
     val blockYtHomeFeed by sessionManager.blockYtHomeFeedFlow.collectAsState()
     val blockIgExplore by sessionManager.blockIgExploreFlow.collectAsState()
     val blockSocialFeeds by sessionManager.blockSocialFeedsFlow.collectAsState()
     val blockedDomains by sessionManager.blockedDomainsFlow.collectAsState()
     val alwaysBlockDomains by sessionManager.alwaysBlockDomainsFlow.collectAsState()
+    val antiUninstallGuard by sessionManager.antiUninstallGuardFlow.collectAsState()
+    val normalModeCapMins by sessionManager.normalModeAppCapMinutesFlow.collectAsState()
     val cooldownSeconds by sessionManager.cooldownSecondsFlow.collectAsState()
     val cooldownPackages by sessionManager.cooldownPackagesFlow.collectAsState()
     val shieldDiagnostics by sessionManager.shieldDiagnosticsFlow.collectAsState()
@@ -314,7 +319,7 @@ fun PermissionsScreen(
             HairlineDivider()
             ShieldPermissionRow(
                 title = "Anti-Uninstall Shield",
-                description = "Prevents app removal or force-stop while locked in.",
+                description = "Required OS lock: prevents uninstalling GetBackToWork even if Accessibility is off.",
                 isGranted = hasDeviceAdmin,
                 icon = Icons.Default.Security,
                 onGrant = {
@@ -470,7 +475,11 @@ fun PermissionsScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Switch(
                     checked = blockIncognito,
-                    onCheckedChange = { sessionManager.setBlockIncognitoEnabled(it) },
+                    onCheckedChange = { next ->
+                        if (!sessionManager.setBlockIncognitoEnabled(next)) {
+                            Toast.makeText(context, "Locked during Strict Focus, Cold Turkey, or Active Schedule.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = InkOnLight,
                         checkedTrackColor = IvoryAction,
@@ -506,7 +515,87 @@ fun PermissionsScreen(
                 Spacer(modifier = Modifier.width(12.dp))
                 Switch(
                     checked = adultFilter,
-                    onCheckedChange = { sessionManager.setAdultFilterEnabled(it) },
+                    onCheckedChange = { next ->
+                        if (!sessionManager.setAdultFilterEnabled(next)) {
+                            Toast.makeText(context, "Locked during Strict Focus, Cold Turkey, or Active Schedule.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = InkOnLight,
+                        checkedTrackColor = IvoryAction,
+                        uncheckedThumbColor = TextMuted,
+                        uncheckedTrackColor = DarkSurfaceVariant
+                    )
+                )
+            }
+
+            HairlineDivider()
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-Pause Shield for BHIM & Banking",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Automatically turns off Accessibility right before launching UPI/banking apps from the launcher.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = autoPauseBanking,
+                    onCheckedChange = { sessionManager.setAutoPauseShieldForBankingEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = InkOnLight,
+                        checkedTrackColor = IvoryAction,
+                        uncheckedThumbColor = TextMuted,
+                        uncheckedTrackColor = DarkSurfaceVariant
+                    )
+                )
+            }
+
+            HairlineDivider()
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Block Settings App Info & Uninstall",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Throws an instant error when opening GetBackToWork App Info or uninstall prompts in Settings (locked during Focus/Cold Turkey).",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = antiUninstallGuard,
+                    onCheckedChange = { next ->
+                        if (!sessionManager.setAntiUninstallGuardEnabled(next)) {
+                            Toast.makeText(context, "Cannot disable Uninstall Guard during active Focus or Cold Turkey.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = InkOnLight,
                         checkedTrackColor = IvoryAction,
@@ -622,6 +711,11 @@ fun PermissionsScreen(
         Text(text = "GRANULAR SURGICAL FEED BLOCKERS", style = SectionHeaderLabel)
         Spacer(modifier = Modifier.height(8.dp))
 
+        val warnIfLocked: (Boolean) -> Unit = { updated ->
+            if (!updated) {
+                Toast.makeText(context, "Locked during Strict Focus, Cold Turkey, or Active Schedule.", Toast.LENGTH_SHORT).show()
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -631,30 +725,44 @@ fun PermissionsScreen(
         ) {
             SurgicalToggleRow(
                 title = "YouTube Shorts & IG Reels",
-                subtitle = "Blocks short-form feeds while keeping study videos & DMs open during Focus.",
+                subtitle = "Blocks short-form feeds during Focus & Cold Turkey while keeping study videos & DMs open.",
                 checked = blockShortsInFocus,
-                onCheckedChange = { sessionManager.setBlockShortsInFocus(it) }
+                onCheckedChange = { warnIfLocked(sessionManager.setBlockShortsInFocus(it)) }
+            )
+            HairlineDivider()
+            SurgicalToggleRow(
+                title = "Block Shorts & Reels in No Mode Too",
+                subtitle = "Zero tolerance outside Focus. Leave OFF to count & remind daily Reels instead.",
+                checked = blockShortsAlways,
+                onCheckedChange = { warnIfLocked(sessionManager.setBlockShortsAlways(it)) }
             )
             HairlineDivider()
             SurgicalToggleRow(
                 title = "YouTube Home Feed",
                 subtitle = "Hides homepage recommendations while keeping Search, Watch & Subscriptions.",
                 checked = blockYtHomeFeed,
-                onCheckedChange = { sessionManager.setBlockYtHomeFeed(it) }
+                onCheckedChange = { warnIfLocked(sessionManager.setBlockYtHomeFeed(it)) }
             )
             HairlineDivider()
             SurgicalToggleRow(
                 title = "Instagram Explore Grid",
                 subtitle = "Blocks algorithmic discovery grid while preserving Direct Messages.",
                 checked = blockIgExplore,
-                onCheckedChange = { sessionManager.setBlockIgExplore(it) }
+                onCheckedChange = { warnIfLocked(sessionManager.setBlockIgExplore(it)) }
             )
             HairlineDivider()
             SurgicalToggleRow(
                 title = "Clean LinkedIn & X Feeds",
                 subtitle = "Closes infinite feeds on LinkedIn Home and X/Twitter 'For you'.",
                 checked = blockSocialFeeds,
-                onCheckedChange = { sessionManager.setBlockSocialAlgoFeeds(it) }
+                onCheckedChange = { warnIfLocked(sessionManager.setBlockSocialAlgoFeeds(it)) }
+            )
+            HairlineDivider()
+            SurgicalToggleRow(
+                title = "Enforce Feed Blockers in No Mode",
+                subtitle = "Runs YT Home, IG Explore & X/LinkedIn blockers even when no Focus mode is active.",
+                checked = alwaysEnforceSurgicalFeeds,
+                onCheckedChange = { warnIfLocked(sessionManager.setAlwaysEnforceSurgicalFeedsEnabled(it)) }
             )
         }
 
@@ -724,6 +832,56 @@ fun PermissionsScreen(
 
         Spacer(modifier = Modifier.height(22.dp))
 
+        Text(text = "NORMAL MODE QUICK-USE CAP", style = SectionHeaderLabel)
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(DarkSurface)
+                .border(0.75.dp, HairlineBorder, RoundedCornerShape(18.dp))
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "Pre-Decided Distraction Budget per App",
+                color = TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "Focus & Ultra lock distracting apps completely. Normal Mode caps pre-decided leisure apps cleanly for quick use (relaxed on Holiday & Travel).",
+                color = TextSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0 to "Off", 10 to "10m", 15 to "15m", 20 to "20m", 30 to "30m").forEach { (mins, label) ->
+                    val selected = normalModeCapMins == mins
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) IvoryAction else DarkSurfaceVariant)
+                            .clickable { warnIfLocked(sessionManager.setNormalModeAppCapMinutes(mins)) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) InkOnLight else TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(22.dp))
+
         Text(text = "CUSTOM BLOCKED WEBSITES", style = SectionHeaderLabel)
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -745,7 +903,7 @@ fun PermissionsScreen(
                     onValueChange = { domainInput = it },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
-                    placeholder = { Text("e.g. reddit.com", color = TextMuted, fontSize = 12.sp) },
+                    placeholder = { Text("e.g. netflix.com, reddit.com", color = TextMuted, fontSize = 12.sp) },
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = DarkSurfaceVariant,
@@ -759,7 +917,18 @@ fun PermissionsScreen(
                 Button(
                     onClick = {
                         if (sessionManager.addBlockedDomain(domainInput)) {
+                            val syncedCount = sessionManager.getDetectedDistractionAppsOnDevice()
+                                .count { it.statusLabel.contains("Web + App") }
                             domainInput = ""
+                            if (!alwaysBlockDomains) {
+                                sessionManager.setAlwaysBlockDomainsEnabled(true)
+                            }
+                            Toast.makeText(
+                                context,
+                                if (syncedCount > 0) "Website & matching app blocked ($syncedCount synced)"
+                                else "Website added & blocked across browsers",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         } else {
                             Toast.makeText(context, "Enter a valid domain like reddit.com", Toast.LENGTH_SHORT).show()
                         }
@@ -770,6 +939,18 @@ fun PermissionsScreen(
                     Icon(Icons.Default.Add, contentDescription = "Add domain", tint = InkOnLight, modifier = Modifier.size(18.dp))
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = if (alwaysBlockDomains) {
+                    "Active in Chrome & browsers AND automatically blocks companion installed apps (e.g. reddit.com -> Reddit app, netflix.com -> Netflix). Relaxed in Holiday & Travel."
+                } else {
+                    "Currently Focus Mode only — toggle Block Always below to enforce web & app blocks in Normal Mode too."
+                },
+                color = if (alwaysBlockDomains) EmeraldMint else TextSecondary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -783,7 +964,7 @@ fun PermissionsScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
                             .background(DarkSurfaceVariant)
-                            .clickable { sessionManager.removeBlockedDomain(domain) }
+                            .clickable { warnIfLocked(sessionManager.removeBlockedDomain(domain)) }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -807,7 +988,7 @@ fun PermissionsScreen(
                 }
                 Switch(
                     checked = alwaysBlockDomains,
-                    onCheckedChange = { sessionManager.setAlwaysBlockDomainsEnabled(it) },
+                    onCheckedChange = { warnIfLocked(sessionManager.setAlwaysBlockDomainsEnabled(it)) },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = InkOnLight,
                         checkedTrackColor = IvoryAction,
@@ -1078,8 +1259,9 @@ private fun CooldownAppPickerDialog(
         title = { Text("Select Mindful Pause Apps", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
         text = {
             LazyColumn(modifier = Modifier.height(340.dp)) {
-                items(apps, key = { it.packageName }) { app ->
+                items(apps, key = { it.uniqueKey }) { app ->
                     val checked = selectedPackages.contains(app.packageName)
+                    val displayName = if (app.isWorkProfile) "${app.appName} (Work)" else app.appName
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1088,7 +1270,7 @@ private fun CooldownAppPickerDialog(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(text = app.appName, color = TextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        Text(text = displayName, color = TextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
                         Checkbox(checked = checked, onCheckedChange = { sessionManager.toggleCooldownPackage(app.packageName) })
                     }
                 }

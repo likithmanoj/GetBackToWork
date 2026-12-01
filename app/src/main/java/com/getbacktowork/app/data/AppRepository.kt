@@ -21,6 +21,20 @@ class AppRepository(private val context: Context) {
     private val sessionManager = FocusSessionManager.getInstance(context)
 
     companion object {
+        @Volatile
+        private var cachedAppsLight: List<AppInfo>? = null
+
+        @Volatile
+        private var cachedAppsFull: List<AppInfo>? = null
+
+        fun getCachedInstalledApps(preferIcons: Boolean = false): List<AppInfo> {
+            return if (preferIcons) {
+                cachedAppsFull ?: emptyList()
+            } else {
+                cachedAppsFull ?: cachedAppsLight ?: emptyList()
+            }
+        }
+
         fun buildUniqueAppKey(
             packageName: String,
             isWorkProfile: Boolean,
@@ -92,7 +106,10 @@ class AppRepository(private val context: Context) {
         }
     }
 
-    suspend fun getAppsForPackages(packages: Set<String>): List<AppInfo> = withContext(Dispatchers.IO) {
+    suspend fun getAppsForPackages(
+        packages: Set<String>,
+        includeIcons: Boolean = true
+    ): List<AppInfo> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val list = mutableListOf<AppInfo>()
         for (pkg in packages) {
@@ -100,12 +117,14 @@ class AppRepository(private val context: Context) {
             try {
                 val appInfo = pm.getApplicationInfo(pkg, 0)
                 val label = pm.getApplicationLabel(appInfo).toString()
-                val iconBitmap = try {
-                    val drawable = pm.getApplicationIcon(pkg)
-                    drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
-                } catch (e: Throwable) {
-                    null
-                }
+                val iconBitmap = if (includeIcons) {
+                    try {
+                        val drawable = pm.getApplicationIcon(pkg)
+                        drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
+                    } catch (e: Throwable) {
+                        null
+                    }
+                } else null
                 list.add(
                     AppInfo(
                         packageName = pkg,
@@ -120,14 +139,14 @@ class AppRepository(private val context: Context) {
             }
         }
 
-        val workApps = loadWorkProfileApps(allowedPackages = packages)
+        val workApps = loadWorkProfileApps(allowedPackages = packages, includeIcons = includeIcons)
             .filter { packages.contains(it.packageName) || packages.contains(it.uniqueKey) }
             .map { it.copy(isAllowed = true) }
 
         (list + workApps).sortedBy { it.appName.lowercase() }
     }
 
-    suspend fun getInstalledApps(): List<AppInfo> = withContext(Dispatchers.IO) {
+    suspend fun getInstalledApps(includeIcons: Boolean = true): List<AppInfo> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
@@ -146,7 +165,8 @@ class AppRepository(private val context: Context) {
         val seen = mutableSetOf<String>()
 
         for (resolveInfo in resolveInfos) {
-            val pkg = resolveInfo.activityInfo?.packageName ?: continue
+            val actInfo = resolveInfo.activityInfo ?: continue
+            val pkg = actInfo.packageName ?: continue
             if (pkg == context.packageName || seen.contains(pkg)) {
                 continue
             }
@@ -158,18 +178,25 @@ class AppRepository(private val context: Context) {
                 pkg
             }
 
-            val iconBitmap = try {
-                val drawable = resolveInfo.loadIcon(pm)
-                drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
-            } catch (e: Throwable) {
-                null
-            }
+            val iconBitmap = if (includeIcons) {
+                try {
+                    val drawable = resolveInfo.loadIcon(pm)
+                    drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
+                } catch (e: Throwable) {
+                    null
+                }
+            } else null
 
-            val isSystem = try {
-                val appInfo = pm.getApplicationInfo(pkg, 0)
-                (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            } catch (e: Throwable) {
-                false
+            val appFlags = actInfo.applicationInfo?.flags
+            val isSystem = if (appFlags != null) {
+                (appFlags and ApplicationInfo.FLAG_SYSTEM) != 0
+            } else {
+                try {
+                    val appInfo = pm.getApplicationInfo(pkg, 0)
+                    (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                } catch (e: Throwable) {
+                    false
+                }
             }
 
             list.add(
@@ -200,12 +227,14 @@ class AppRepository(private val context: Context) {
                         pkg
                     }
 
-                    val iconBitmap = try {
-                        val drawable = pm.getApplicationIcon(appInfo)
-                        drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
-                    } catch (e: Throwable) {
-                        null
-                    }
+                    val iconBitmap = if (includeIcons) {
+                        try {
+                            val drawable = pm.getApplicationIcon(appInfo)
+                            drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
+                        } catch (e: Throwable) {
+                            null
+                        }
+                    } else null
 
                     list.add(
                         AppInfo(
@@ -222,13 +251,21 @@ class AppRepository(private val context: Context) {
             }
         }
 
-        val workApps = loadWorkProfileApps(allowedPackages = allowedPackages)
-        val combined = list + workApps
-        Log.d("GetBackToWork", "Total installed apps loaded: ${combined.size} (work=${workApps.size})")
-        combined.sortedBy { it.appName.lowercase() }
+        val workApps = loadWorkProfileApps(allowedPackages = allowedPackages, includeIcons = includeIcons)
+        val combined = (list + workApps).sortedBy { it.appName.lowercase() }
+        Log.d("GetBackToWork", "Total installed apps loaded: ${combined.size} (work=${workApps.size}, icons=$includeIcons)")
+        if (includeIcons) {
+            cachedAppsFull = combined
+        } else {
+            cachedAppsLight = combined
+        }
+        combined
     }
 
-    private fun loadWorkProfileApps(allowedPackages: Set<String>): List<AppInfo> {
+    private fun loadWorkProfileApps(
+        allowedPackages: Set<String>,
+        includeIcons: Boolean = true
+    ): List<AppInfo> {
         val workList = mutableListOf<AppInfo>()
         try {
             val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps ?: return emptyList()
@@ -258,12 +295,14 @@ class AppRepository(private val context: Context) {
                         pkg
                     }
 
-                    val iconBitmap = try {
-                        val drawable = activityInfo.getBadgedIcon(0)
-                        drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
-                    } catch (_: Throwable) {
-                        null
-                    }
+                    val iconBitmap = if (includeIcons) {
+                        try {
+                            val drawable = activityInfo.getBadgedIcon(0)
+                            drawable.toBitmap(width = 96, height = 96, config = Bitmap.Config.ARGB_8888).asImageBitmap()
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    } else null
 
                     workList.add(
                         AppInfo(

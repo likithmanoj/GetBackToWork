@@ -1,5 +1,7 @@
 package com.getbacktowork.app.ui.launcher
 
+import android.app.admin.DevicePolicyManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.provider.MediaStore
@@ -93,6 +95,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.getbacktowork.app.data.AppInfo
 import com.getbacktowork.app.data.AppRepository
 import com.getbacktowork.app.data.FocusSessionManager
+import com.getbacktowork.app.service.AdminReceiver
 import com.getbacktowork.app.service.AppBlockerAccessibilityService
 import com.getbacktowork.app.ui.MainActivity
 import com.getbacktowork.app.ui.components.AppRuleConfigDialog
@@ -191,8 +194,9 @@ class MinimalistHomeActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MinimalistHomeContent(
+internal fun MinimalistHomeContent(
     sessionManager: FocusSessionManager,
+    blockedNotice: String? = null,
     onOpenDashboard: () -> Unit,
     onOpenPhone: () -> Unit,
     onOpenCamera: () -> Unit,
@@ -212,6 +216,7 @@ private fun MinimalistHomeContent(
     val isHomePinnedCustomized by sessionManager.homePinnedCustomizedFlow.collectAsState()
     val diaryEntries by sessionManager.diaryEntriesFlow.collectAsState()
     val dailyGoal by sessionManager.dailyScreenGoalFlow.collectAsState()
+    val dailyReelsGoal by sessionManager.dailyReelsGoalFlow.collectAsState()
     val customAppNames by sessionManager.customAppNamesFlow.collectAsState()
     val lifeGoals by sessionManager.lifeGoalsFlow.collectAsState()
     val scheduleConfig by sessionManager.scheduleConfigFlow.collectAsState()
@@ -219,11 +224,19 @@ private fun MinimalistHomeContent(
     val appDailyCaps by sessionManager.appDailyCapsFlow.collectAsState()
     val appTodayUsage by sessionManager.appTodayUsageFlow.collectAsState()
     val earnedScrollUntil by sessionManager.earnedScrollUntilFlow.collectAsState()
+    val blockedDomains by sessionManager.blockedDomainsFlow.collectAsState()
+    val normalModeCapMins by sessionManager.normalModeAppCapMinutesFlow.collectAsState()
     val wallpaperState by sessionManager.launcherWallpaperStateFlow.collectAsState()
     val pausedForBanking by sessionManager.accessibilityPausedForBankingFlow.collectAsState()
 
     var isAccessibilityEnabled by remember {
         mutableStateOf(AppBlockerAccessibilityService.isAccessibilityServiceEnabled(context))
+    }
+    var hasDeviceAdmin by remember {
+        mutableStateOf(
+            (context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager)
+                ?.isAdminActive(AdminReceiver.getComponentName(context)) == true
+        )
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -231,6 +244,8 @@ private fun MinimalistHomeContent(
             if (event == Lifecycle.Event.ON_RESUME) {
                 val enabledNow = AppBlockerAccessibilityService.isAccessibilityServiceEnabled(context)
                 isAccessibilityEnabled = enabledNow
+                hasDeviceAdmin = (context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager)
+                    ?.isAdminActive(AdminReceiver.getComponentName(context)) == true
                 if (enabledNow && sessionManager.isAccessibilityPausedForBanking()) {
                     sessionManager.setAccessibilityPausedForBanking(false)
                     AppBlockerAccessibilityService.cancelBankingPauseNotification(context)
@@ -253,8 +268,33 @@ private fun MinimalistHomeContent(
         }
     }
 
-    var installedApps by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
-    var allowedApps by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
+    fun resolveAppNamesSorted(raw: List<AppInfo>): List<AppInfo> {
+        return raw.map {
+            val resolvedName = sessionManager.resolveAppName(
+                it.uniqueKey,
+                sessionManager.resolveAppName(it.packageName, it.appName)
+            )
+            it.copy(appName = resolvedName)
+        }.sortedBy { it.appName.lowercase() }
+    }
+
+    fun filterAllowedFromRaw(raw: List<AppInfo>): List<AppInfo> {
+        val rawAllowed = if (ultraFocusState.isTransitPassActive) {
+            raw.filter {
+                allowedPackages.contains(it.packageName) ||
+                    allowedPackages.contains(it.uniqueKey) ||
+                    sessionManager.isTransitEssentialApp(it.packageName)
+            }
+        } else {
+            raw.filter { allowedPackages.contains(it.packageName) || allowedPackages.contains(it.uniqueKey) }
+        }
+        return resolveAppNamesSorted(rawAllowed)
+    }
+
+    val cachedRaw = remember { AppRepository.getCachedInstalledApps(preferIcons = false) }
+    var installedApps by remember { mutableStateOf(resolveAppNamesSorted(cachedRaw)) }
+    var allowedApps by remember { mutableStateOf(filterAllowedFromRaw(cachedRaw)) }
+    var hasLoadedApps by remember { mutableStateOf(cachedRaw.isNotEmpty()) }
     var tickNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var showEmergencyPassDialog by remember { mutableStateOf(false) }
     var showRealityCheckDialog by remember { mutableStateOf(false) }
@@ -279,27 +319,35 @@ private fun MinimalistHomeContent(
 
     LaunchedEffect(allowedPackages, ultraFocusState.isTransitPassActive, customAppNames) {
         val repo = AppRepository(context)
-        val allRaw = repo.getInstalledApps()
-        val all = allRaw.map {
-            val resolvedName = sessionManager.resolveAppName(
-                it.uniqueKey,
-                sessionManager.resolveAppName(it.packageName, it.appName)
-            )
-            it.copy(appName = resolvedName)
-        }.sortedBy { it.appName.lowercase() }
-        installedApps = all
-        val rawAllowed = if (ultraFocusState.isTransitPassActive) {
-            allRaw.filter { allowedPackages.contains(it.packageName) || sessionManager.isTransitEssentialApp(it.packageName) }
-        } else {
-            repo.getAppsForPackages(allowedPackages)
+        val allRaw = repo.getInstalledApps(includeIcons = false)
+        installedApps = resolveAppNamesSorted(allRaw)
+        allowedApps = filterAllowedFromRaw(allRaw)
+        hasLoadedApps = true
+    }
+
+    fun launchWithAutoBankingPause(app: AppInfo) {
+        if (!shouldBlock &&
+            sessionManager.canPauseAccessibilityForBanking() &&
+            sessionManager.isAutoPauseShieldForBankingEnabled() &&
+            sessionManager.isBankingOrUpiPackage(app.packageName) &&
+            AppBlockerAccessibilityService.isAccessibilityServiceEnabled(context)
+        ) {
+            val paused = AppBlockerAccessibilityService.pauseForBanking(context)
+            isAccessibilityEnabled = AppBlockerAccessibilityService.isAccessibilityServiceEnabled(context)
+            if (paused) {
+                Toast.makeText(
+                    context,
+                    "Paused Shield for ${app.appName} — tap banner after UPI",
+                    Toast.LENGTH_SHORT
+                ).show()
+                coroutineScope.launch {
+                    delay(180L)
+                    onLaunchApp(app)
+                }
+                return
+            }
         }
-        allowedApps = rawAllowed.map {
-            val resolvedName = sessionManager.resolveAppName(
-                it.uniqueKey,
-                sessionManager.resolveAppName(it.packageName, it.appName)
-            )
-            it.copy(appName = resolvedName)
-        }.sortedBy { it.appName.lowercase() }
+        onLaunchApp(app)
     }
 
     LaunchedEffect(lifecycleOwner) {
@@ -316,7 +364,7 @@ private fun MinimalistHomeContent(
         }
     }
 
-    val advice = remember(diaryEntries, dailyGoal, ultraFocusState.isEnabled) {
+    val advice = remember(diaryEntries, dailyGoal, dailyReelsGoal, ultraFocusState.isEnabled, sessionState.isActive) {
         sessionManager.getDailyCoachAdvice()
     }
     val yearProgress = remember(tickNow) { sessionManager.getYearProgressInfo() }
@@ -381,6 +429,7 @@ private fun MinimalistHomeContent(
                         tickNow = tickNow,
                         shouldBlock = shouldBlock,
                         isUltraFocus = isUltraFocus,
+                        blockedNotice = blockedNotice,
                         sessionState = sessionState,
                         ultraFocusState = ultraFocusState,
                         holidayState = holidayState,
@@ -389,6 +438,7 @@ private fun MinimalistHomeContent(
                         yearDaysLeft = "${yearProgress.daysRemaining}d left in ${yearProgress.year}",
                         topLifeGoal = lifeGoals.firstOrNull().orEmpty(),
                         visibleApps = homeVisibleApps,
+                        hasLoadedApps = hasLoadedApps,
                         workDropdownApps = if (shouldBlock) {
                             AppRepository.partitionPersonalAndWorkApps(allowedApps).second
                         } else {
@@ -423,7 +473,7 @@ private fun MinimalistHomeContent(
                                 handleIdleAppTap(
                                     app = app,
                                     sessionManager = sessionManager,
-                                    onImmediateLaunch = { onLaunchApp(app) },
+                                    onImmediateLaunch = { launchWithAutoBankingPause(app) },
                                     onRequirePause = { pausedTargetApp = app }
                                 )
                             }
@@ -443,6 +493,11 @@ private fun MinimalistHomeContent(
                     MinimalistAllAppsPage(
                         allApps = installedApps,
                         homePinnedPackages = effectivePinnedPackages,
+                        sessionManager = sessionManager,
+                        appTodayUsage = appTodayUsage,
+                        blockedDomains = blockedDomains,
+                        normalModeCapMins = normalModeCapMins,
+                        isRelaxedMode = holidayState.isHolidayActiveToday || travelState.isTravelActive,
                         onTogglePin = { app ->
                             val fallbackKeys = if (!isHomePinnedCustomized) {
                                 fallbackHomeApps.map { it.uniqueKey }
@@ -467,7 +522,7 @@ private fun MinimalistHomeContent(
                             handleIdleAppTap(
                                 app = app,
                                 sessionManager = sessionManager,
-                                onImmediateLaunch = { onLaunchApp(app) },
+                                onImmediateLaunch = { launchWithAutoBankingPause(app) },
                                 onRequirePause = { pausedTargetApp = app }
                             )
                         }
@@ -527,6 +582,8 @@ private fun MinimalistHomeContent(
             app = targetApp,
             screenUsedMinutes = advice.screenUsedMinutes,
             screenGoalMinutes = advice.screenGoalMinutes,
+            reelsWatched = advice.reelsWatched,
+            reelsGoal = advice.reelsGoal,
             onDismiss = { pausedTargetApp = null },
             onProceed = {
                 pausedTargetApp = null
@@ -595,7 +652,7 @@ private fun handleIdleAppTap(
     val isPrivileged = sessionManager.isAppAllowed(app.packageName) ||
         sessionManager.isTransitEssentialApp(app.packageName)
     val shouldPause = !isPrivileged &&
-        sessionManager.isDailyScreenGoalExceeded() &&
+        (sessionManager.isDailyScreenGoalExceeded() || sessionManager.isDailyReelsGoalExceeded()) &&
         !sessionManager.isHolidayToday() &&
         !sessionManager.isTravelModeActive()
     if (shouldPause) {
@@ -611,6 +668,7 @@ private fun MinimalistHomeMainPage(
     tickNow: Long,
     shouldBlock: Boolean,
     isUltraFocus: Boolean,
+    blockedNotice: String?,
     sessionState: FocusSessionManager.SessionState,
     ultraFocusState: FocusSessionManager.UltraFocusState,
     holidayState: FocusSessionManager.HolidayState,
@@ -619,6 +677,7 @@ private fun MinimalistHomeMainPage(
     yearDaysLeft: String,
     topLifeGoal: String,
     visibleApps: List<AppInfo>,
+    hasLoadedApps: Boolean,
     workDropdownApps: List<AppInfo>,
     sessionManager: FocusSessionManager,
     isAccessibilityEnabled: Boolean,
@@ -785,6 +844,16 @@ private fun MinimalistHomeMainPage(
                     style = TextStyle(fontFeatureSettings = "tnum")
                 )
             }
+            if (!blockedNotice.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = blockedNotice,
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         } else {
             val accentColor = when (advice.level) {
                 FocusSessionManager.AdviceLevel.GOOD -> EmeraldMint
@@ -845,9 +914,22 @@ private fun MinimalistHomeMainPage(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Screen: ${advice.screenUsedMinutes}m / ${advice.screenGoalMinutes}m",
+                        text = "Screen: ${advice.screenUsedMinutes}m/${advice.screenGoalMinutes}m",
                         color = TextMuted,
                         fontSize = 11.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+                    val reelsOverCap = advice.reelsWatched >= advice.reelsGoal
+                    val reelsNearCap = advice.reelsWatched >= (advice.reelsGoal * 0.75f).toInt()
+                    Text(
+                        text = "Reels: ${advice.reelsWatched}/${advice.reelsGoal}",
+                        color = when {
+                            reelsOverCap -> SignalCoral
+                            reelsNearCap -> BrandPrimary
+                            else -> TextMuted
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = if (reelsNearCap) FontWeight.SemiBold else FontWeight.Normal,
                         style = TextStyle(fontFeatureSettings = "tnum")
                     )
                     Text(
@@ -867,6 +949,19 @@ private fun MinimalistHomeMainPage(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(modifier = Modifier.height(5.dp))
+                val normalCapNow = sessionManager.getNormalModeAppCapMinutes()
+                val modeSummary = when {
+                    travelState.isTravelActive -> "Travel Mode · Distractions relaxed for transit"
+                    holidayState.isHolidayActiveToday -> "Holiday Mode · Conscious limits relaxed"
+                    else -> "Normal Mode · Sites+Shorts blocked · ${if (normalCapNow > 0) "${normalCapNow}m/app quick-use" else "Uncapped"}"
+                }
+                Text(
+                    text = modeSummary,
+                    color = if (holidayState.isHolidayActiveToday || travelState.isTravelActive) EmeraldMint else BrandPrimary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium
+                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -984,6 +1079,11 @@ private fun MinimalistHomeMainPage(
                 }
             }
         } else if (!shouldBlock) {
+            val localContext = LocalContext.current
+            val dpm = remember { localContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager }
+            val adminGranted = remember(tickNow, isAccessibilityEnabled) {
+                dpm?.isAdminActive(AdminReceiver.getComponentName(localContext)) == true
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier
@@ -1004,24 +1104,51 @@ private fun MinimalistHomeMainPage(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Accessibility Shield On",
+                        text = if (adminGranted) "Shield + Admin On" else "Accessibility On",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
-                Text(
-                    text = "Pause for UPI",
-                    color = BrandPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(DarkSurfaceVariant)
-                        .border(0.5.dp, BrandPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                        .clickable { onPauseAccessibilityForBanking() }
-                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!adminGranted) {
+                        Text(
+                            text = "Lock Uninstall",
+                            color = SignalCoral,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(DarkSurfaceVariant)
+                                .border(0.5.dp, SignalCoral.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                .clickable {
+                                    val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                                        putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, AdminReceiver.getComponentName(localContext))
+                                        putExtra(
+                                            DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                            "Enables OS-level Anti-Uninstall protection so GetBackToWork cannot be uninstalled."
+                                        )
+                                    }
+                                    localContext.startActivity(intent)
+                                }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (sessionManager.canPauseAccessibilityForBanking()) {
+                        Text(
+                            text = "Pause for UPI",
+                            color = BrandPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(DarkSurfaceVariant)
+                                .border(0.5.dp, BrandPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .clickable { onPauseAccessibilityForBanking() }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -1070,7 +1197,7 @@ private fun MinimalistHomeMainPage(
         Spacer(modifier = Modifier.height(8.dp))
 
         // Typographic Distraction-Free App Rows + Optional Work Profile Dropdown
-        if (!shouldBlock && primaryVisibleApps.isEmpty() && workDropdownApps.isEmpty()) {
+        if (hasLoadedApps && !shouldBlock && primaryVisibleApps.isEmpty() && workDropdownApps.isEmpty()) {
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -1104,11 +1231,12 @@ private fun MinimalistHomeMainPage(
                 }
             }
         } else {
+            val effectiveWorkExpanded = workExpanded || (shouldBlock && primaryVisibleApps.isEmpty() && workDropdownApps.isNotEmpty())
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                if (!shouldBlock && primaryVisibleApps.isEmpty()) {
+                if (hasLoadedApps && !shouldBlock && primaryVisibleApps.isEmpty()) {
                     item(key = "empty_pinned_hint") {
                         Text(
                             text = "No pinned essentials yet — tap Edit above or open Work Profile below.",
@@ -1119,46 +1247,33 @@ private fun MinimalistHomeMainPage(
                     }
                 }
                 items(primaryVisibleApps, key = { it.uniqueKey }) { app ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .combinedClickable(
-                                onClick = { onOpenApp(app) },
-                                onLongClick = if (!shouldBlock) {
-                                    { onOpenAppOptions(app) }
-                                } else {
-                                    null
-                                }
-                            )
-                            .padding(horizontal = 2.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = app.appName,
-                                color = TextPrimary,
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.Light,
-                                letterSpacing = 0.2.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (app.isWorkProfile) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                WorkProfileBadge()
-                            }
-                        }
-                        if (ultraFocusState.isTransitPassActive && sessionManager.isTransitEssentialApp(app.packageName)) {
-                            Text(
-                                text = "TRANSIT",
-                                style = MicroLabelText,
-                                color = SkyCyan
+                    MinimalistHomeAppRow(
+                        app = app,
+                        shouldBlock = shouldBlock,
+                        isTransitBadgeVisible = ultraFocusState.isTransitPassActive &&
+                            sessionManager.isTransitEssentialApp(app.packageName),
+                        onOpenApp = { onOpenApp(app) },
+                        onOpenAppOptions = { onOpenAppOptions(app) }
+                    )
+                }
+                if (workDropdownApps.isNotEmpty()) {
+                    item(key = "home_work_dropdown") {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        WorkProfileDropdownHeader(
+                            count = workDropdownApps.size,
+                            expanded = effectiveWorkExpanded,
+                            onToggle = { workExpanded = !workExpanded }
+                        )
+                    }
+                    if (effectiveWorkExpanded) {
+                        items(workDropdownApps, key = { "home_work_${it.uniqueKey}" }) { app ->
+                            MinimalistHomeAppRow(
+                                app = app,
+                                shouldBlock = shouldBlock,
+                                isTransitBadgeVisible = ultraFocusState.isTransitPassActive &&
+                                    sessionManager.isTransitEssentialApp(app.packageName),
+                                onOpenApp = { onOpenApp(app) },
+                                onOpenAppOptions = { onOpenAppOptions(app) }
                             )
                         }
                     }
@@ -1312,6 +1427,11 @@ private fun MinimalistHomeMainPage(
 private fun MinimalistAllAppsPage(
     allApps: List<AppInfo>,
     homePinnedPackages: Set<String>,
+    sessionManager: FocusSessionManager,
+    appTodayUsage: Map<String, FocusSessionManager.AppTodayUsage>,
+    blockedDomains: Set<String>,
+    normalModeCapMins: Int,
+    isRelaxedMode: Boolean,
     onTogglePin: (AppInfo) -> Unit,
     onOpenAppOptions: (AppInfo) -> Unit,
     onBackHome: () -> Unit,
@@ -1327,6 +1447,21 @@ private fun MinimalistAllAppsPage(
         AppRepository.partitionPersonalAndWorkApps(filteredApps)
     }
     val effectiveWorkExpanded = workExpanded || searchQuery.isNotBlank()
+
+    fun resolveNormalAppBadge(pkg: String): Pair<String, Boolean>? {
+        if (isRelaxedMode) return null
+        val siteBlock = sessionManager.getDomainBlockingAppReason(pkg)
+        if (siteBlock != null) {
+            return "SITE BLOCKED" to true
+        }
+        val cap = sessionManager.getEffectiveAppDailyCap(pkg)
+        if (cap != null && cap.maxMinutesPerDay > 0) {
+            val used = appTodayUsage[pkg]?.minutes ?: 0
+            val rem = (cap.maxMinutesPerDay - used).coerceAtLeast(0)
+            return (if (rem == 0) "LIMIT HIT" else "${rem}m LEFT") to (rem == 0)
+        }
+        return null
+    }
 
     Column(
         modifier = Modifier
@@ -1421,9 +1556,13 @@ private fun MinimalistAllAppsPage(
                 }
                 if (effectiveWorkExpanded) {
                     items(workApps, key = { "all_work_${it.uniqueKey}" }) { app ->
+                        val badge = remember(app.packageName, blockedDomains, normalModeCapMins, appTodayUsage, isRelaxedMode) {
+                            resolveNormalAppBadge(app.packageName)
+                        }
                         MinimalistAllAppRow(
                             app = app,
                             isPinned = homePinnedPackages.contains(app.uniqueKey),
+                            statusBadge = badge,
                             onSelectApp = { onSelectApp(app) },
                             onOpenAppOptions = { onOpenAppOptions(app) },
                             onTogglePin = { onTogglePin(app) }
@@ -1435,10 +1574,14 @@ private fun MinimalistAllAppsPage(
                 }
             }
             items(personalApps, key = { it.uniqueKey }) { app ->
+                val badge = remember(app.packageName, blockedDomains, normalModeCapMins, appTodayUsage, isRelaxedMode) {
+                    resolveNormalAppBadge(app.packageName)
+                }
                 MinimalistAllAppRow(
                     app = app,
                     isPinned = homePinnedPackages.contains(app.uniqueKey) ||
                         (!app.isWorkProfile && homePinnedPackages.contains(app.packageName)),
+                    statusBadge = badge,
                     onSelectApp = { onSelectApp(app) },
                     onOpenAppOptions = { onOpenAppOptions(app) },
                     onTogglePin = { onTogglePin(app) }
@@ -1450,9 +1593,60 @@ private fun MinimalistAllAppsPage(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun MinimalistHomeAppRow(
+    app: AppInfo,
+    shouldBlock: Boolean,
+    isTransitBadgeVisible: Boolean,
+    onOpenApp: () -> Unit,
+    onOpenAppOptions: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .combinedClickable(
+                onClick = onOpenApp,
+                onLongClick = if (!shouldBlock) onOpenAppOptions else null
+            )
+            .padding(horizontal = 2.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = app.appName,
+                color = TextPrimary,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Light,
+                letterSpacing = 0.2.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (app.isWorkProfile) {
+                Spacer(modifier = Modifier.width(8.dp))
+                WorkProfileBadge()
+            }
+        }
+        if (isTransitBadgeVisible) {
+            Text(
+                text = "TRANSIT",
+                style = MicroLabelText,
+                color = SkyCyan
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun MinimalistAllAppRow(
     app: AppInfo,
     isPinned: Boolean,
+    statusBadge: Pair<String, Boolean>? = null,
     onSelectApp: () -> Unit,
     onOpenAppOptions: () -> Unit,
     onTogglePin: () -> Unit
@@ -1475,13 +1669,21 @@ private fun MinimalistAllAppRow(
         ) {
             Text(
                 text = app.appName,
-                color = TextPrimary,
+                color = if (statusBadge?.second == true) TextMuted else TextPrimary,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Light,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false)
             )
+            if (statusBadge != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = statusBadge.first,
+                    style = MicroLabelText,
+                    color = if (statusBadge.second) SignalCoral else BrandPrimary
+                )
+            }
             if (app.isWorkProfile) {
                 Spacer(modifier = Modifier.width(8.dp))
                 WorkProfileBadge()
@@ -1504,6 +1706,8 @@ private fun MindfulAppPauseDialog(
     app: AppInfo,
     screenUsedMinutes: Int,
     screenGoalMinutes: Int,
+    reelsWatched: Int,
+    reelsGoal: Int,
     onDismiss: () -> Unit,
     onProceed: () -> Unit
 ) {
@@ -1547,8 +1751,14 @@ private fun MindfulAppPauseDialog(
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(8.dp))
+                val statsSummary = buildString {
+                    append("${screenUsedMinutes}m/${screenGoalMinutes}m screen")
+                    if (reelsWatched > 0) {
+                        append(" and $reelsWatched/$reelsGoal Reels")
+                    }
+                }
                 Text(
-                    text = "You've used ${screenUsedMinutes}m today (cap: ${screenGoalMinutes}m). Ask yourself if this app is essential right now.",
+                    text = "You've used $statsSummary today. Ask yourself if this app is essential right now.",
                     color = TextSecondary,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center,

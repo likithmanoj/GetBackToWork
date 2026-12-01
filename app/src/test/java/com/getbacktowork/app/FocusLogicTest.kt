@@ -3,6 +3,7 @@ package com.getbacktowork.app
 import android.content.SharedPreferences
 import com.getbacktowork.app.data.AppInfo
 import com.getbacktowork.app.data.AppRepository
+import com.getbacktowork.app.data.CalendarHolidayHelper
 import com.getbacktowork.app.data.FocusSessionManager
 import com.getbacktowork.app.service.AppBlockerAccessibilityService
 import com.getbacktowork.app.ui.overlay.ClarityPuzzleBank
@@ -147,6 +148,16 @@ class FocusLogicTest {
         for (pkg in testPackages) {
             assertTrue("Expected $pkg to be recognized as phone/emergency", manager.isAppAllowed(pkg))
         }
+        // Loose "phone" / "dialer" substrings or Samsung Gaming Hub must NOT leak through allowlist
+        val nonDialerPackages = listOf(
+            "com.my.phone.game",
+            "com.headphones.eq",
+            "com.samsung.android.game.gamehome",
+            "com.samsung.android.game.gos"
+        )
+        for (pkg in nonDialerPackages) {
+            assertFalse("Expected $pkg NOT to be auto-allowed", manager.isAppAllowed(pkg))
+        }
     }
 
     @Test
@@ -286,6 +297,10 @@ class FocusLogicTest {
 
         manager.setHolidayMasterEnabled(true)
         manager.setHolidayManualEnabled(true)
+        // 1-day-ahead rule: planning today applies tomorrow, never same-day impulsively
+        assertFalse(manager.isHolidayToday())
+        advanceClock(24 * 60 * 60 * 1000L)
+        assertTrue(manager.isHolidayToday())
         manager.setHolidayLimitType(FocusSessionManager.LIMIT_TYPE_REELS)
         manager.setHolidayLimitValue(200)
 
@@ -504,15 +519,15 @@ class FocusLogicTest {
     @Test
     fun testTravelModeLifeOutsidePhoneReminders() {
         val (manager, _, _) = createManager()
-        assertTrue(manager.activateTravelMode(2))
+        assertTrue(manager.activateTravelMode(2, destinationNote = "Mumbai Train"))
+        assertEquals("Mumbai Train", manager.travelStateFlow.value.destinationNote)
         assertFalse(manager.isTravelLifeReminderDue())
 
-        repeat(24) { manager.incrementTravelReelsScrolled() }
+        // Travel Mode has no interrupting caps/limits even past 25 Reels; counts stay passive
+        repeat(30) { manager.incrementTravelReelsScrolled() }
+        manager.addTravelScreenMinutesUsed(45)
         assertFalse(manager.isTravelLifeReminderDue())
-
-        manager.incrementTravelReelsScrolled()
-        assertTrue("25 Travel Reels should trigger outdoor life check-in", manager.isTravelLifeReminderDue())
-        assertEquals(25, manager.getActiveReelsOverlayCount())
+        assertEquals(30, manager.getActiveReelsOverlayCount())
     }
 
     @Test
@@ -691,13 +706,20 @@ class FocusLogicTest {
         assertFalse(manager.isEarnedScrollActive())
         assertTrue(manager.shouldBlockApps())
 
-        // Disable work, enable Sleep Wind-Down 23:00 -> 07:00, advance to 01:30 next morning
-        manager.setWorkSchedule(enabled = false)
-        manager.setSleepSchedule(enabled = true, startMinute = 23 * 60, endMinute = 7 * 60)
+        // Disabling Work Schedule while its active window is running must be rejected
+        assertFalse(manager.setWorkSchedule(enabled = false))
+        assertTrue(manager.isScheduledFocusActiveNow())
+
+        // Advance past 17:00 (14:41 -> 17:41) so Work Schedule is no longer active, then test Sleep 23:00 -> 07:00
+        advanceTime(3L * 60L * 60L * 1000L)
         assertFalse(manager.isScheduledFocusActiveNow())
-        advanceTime(10L * 60L * 60L * 1000L + 50L * 60L * 1000L) // ~01:31
+        assertTrue(manager.setWorkSchedule(enabled = false))
+        assertTrue(manager.setSleepSchedule(enabled = true, startMinute = 23 * 60, endMinute = 7 * 60))
+        assertFalse(manager.isScheduledFocusActiveNow())
+        advanceTime(7L * 60L * 60L * 1000L + 50L * 60L * 1000L) // ~01:31
         assertTrue("Overnight sleep schedule must hold across midnight", manager.isScheduledFocusActiveNow())
         assertTrue(manager.shouldBlockApps())
+        assertFalse("Active sleep schedule cannot be disabled mid-window", manager.setSleepSchedule(enabled = false))
     }
 
     @Test
@@ -1148,5 +1170,554 @@ class FocusLogicTest {
         assertFalse(manager.canPauseAccessibilityForBanking())
         assertFalse(manager.setAccessibilityPausedForBanking(true))
         assertFalse(manager.isAccessibilityPausedForBanking())
+    }
+
+    @Test
+    fun testEverydayNoModeReelsCountReminderAndFeedBlockerDefaults() {
+        var now = 3_000_000L
+        val prefs = InMemorySharedPreferences()
+        val manager = FocusSessionManager(
+            context = null,
+            prefs = prefs,
+            clock = { now },
+            startTimerService = {},
+            stopTimerService = {}
+        )
+
+        // Surgical feeds & Shorts/Reels enforcement default ON in Normal Mode, customizable off when counting Reels
+        assertTrue(manager.isAlwaysEnforceSurgicalFeedsEnabled())
+        assertTrue(manager.isBlockShortsAlways())
+        manager.setBlockShortsAlways(false)
+        assertFalse(manager.isBlockShortsAlways())
+        assertEquals(FocusSessionManager.DEFAULT_DAILY_REELS_GOAL, manager.getDailyReelsGoalCount())
+
+        manager.setDailyReelsGoalCount(10)
+        assertEquals(10, manager.getDailyReelsGoalCount())
+        assertFalse(manager.isEverydayReelsCheckInDue())
+
+        repeat(9) { manager.recordEverydayReelScrolled() }
+        assertEquals(9, manager.getTodayReelsWatched())
+        assertFalse(manager.isEverydayReelsCheckInDue())
+        assertEquals(FocusSessionManager.AdviceLevel.CAUTION, manager.getDailyCoachAdvice().level)
+
+        // Reaching 10th Reel in No Mode triggers everyday reminder & escalates coach advice
+        manager.recordEverydayReelScrolled()
+        assertTrue(manager.isEverydayReelsCheckInDue())
+        val advice = manager.getDailyCoachAdvice()
+        assertEquals(FocusSessionManager.AdviceLevel.LOCK_RECOMMENDED, advice.level)
+        assertEquals(10, advice.reelsWatched)
+        assertEquals(10, advice.reelsGoal)
+
+        // Snoozing suppresses repeat popup for 30m, then reminder triggers again afterward
+        manager.snoozeHolidayReminder(30)
+        assertFalse(manager.isEverydayReelsCheckInDue())
+        now += 31 * 60_000L
+        assertTrue(manager.isEverydayReelsCheckInDue())
+    }
+
+    @Test
+    fun testFloatingOverlayExitHysteresisAndTransientOverlays() {
+        assertTrue(AppBlockerAccessibilityService.isTransientOverlayPackage("com.samsung.android.spay.pay.HintService"))
+        assertTrue(AppBlockerAccessibilityService.isTransientOverlayPackage("com.sec.android.app.launcher.cocktailbarservice"))
+        assertFalse(AppBlockerAccessibilityService.isTransientOverlayPackage("com.google.android.youtube"))
+
+        // Watching a 30s Reel uninterrupted with sparse / partial frame updates keeps overlay steady
+        val (hideSparse, count1, anchor1) = AppBlockerAccessibilityService.evaluateNonShortsExit(
+            sameShortsApp = true,
+            wasInShortsPlayer = true,
+            isShortCandidate = true,
+            isSwitchToOtherApp = false,
+            hasRichTree = false,
+            explicitlySafeNonShortsTab = false,
+            prevConfirmCount = 0,
+            firstConfirmTs = 0L,
+            nowMs = 10_000L
+        )
+        assertFalse(hideSparse)
+        assertEquals(0, count1)
+
+        // Single rich non-Shorts frame does not prematurely kill overlay (prevents blinking)
+        val (hideFirstRich, count2, anchor2) = AppBlockerAccessibilityService.evaluateNonShortsExit(
+            sameShortsApp = true,
+            wasInShortsPlayer = true,
+            isShortCandidate = true,
+            isSwitchToOtherApp = false,
+            hasRichTree = true,
+            explicitlySafeNonShortsTab = false,
+            prevConfirmCount = count1,
+            firstConfirmTs = anchor1,
+            nowMs = 15_000L
+        )
+        assertFalse(hideFirstRich)
+        assertEquals(1, count2)
+        assertEquals(15_000L, anchor2)
+
+        // Second rich non-Shorts frame >= 900ms later cleanly confirms exit
+        val (hideConfirmed, _, _) = AppBlockerAccessibilityService.evaluateNonShortsExit(
+            sameShortsApp = true,
+            wasInShortsPlayer = true,
+            isShortCandidate = true,
+            isSwitchToOtherApp = false,
+            hasRichTree = true,
+            explicitlySafeNonShortsTab = false,
+            prevConfirmCount = count2,
+            firstConfirmTs = anchor2,
+            nowMs = 16_000L
+        )
+        assertTrue(hideConfirmed)
+
+        // Navigating to a safe tab (DMs / Subscriptions) or switching apps hides immediately
+        val (hideSwitch, _, _) = AppBlockerAccessibilityService.evaluateNonShortsExit(
+            sameShortsApp = false,
+            wasInShortsPlayer = true,
+            isShortCandidate = false,
+            isSwitchToOtherApp = true,
+            hasRichTree = false,
+            explicitlySafeNonShortsTab = false,
+            prevConfirmCount = 0,
+            firstConfirmTs = 0L,
+            nowMs = 20_000L
+        )
+        assertTrue(hideSwitch)
+    }
+
+    @Test
+    fun testColdTurkeyAutoUnlocksAndResumesNormalScreenWhenTimerCompletes() {
+        val (manager, _, advanceTime) = createManager()
+
+        manager.startUltraFocusNow(durationHours = 4)
+        assertTrue(manager.isUltraFocusActive())
+        assertTrue(manager.shouldBlockApps())
+
+        // Still locked right before 4h elapses
+        advanceTime(4L * 60L * 60L * 1000L - 1_000L)
+        assertTrue(manager.isUltraFocusActive())
+        assertTrue(manager.shouldBlockApps())
+
+        // Once 4h completes, Cold Turkey auto-exits and restores normal unlocked state without manual intervention
+        advanceTime(1_000L)
+        assertFalse(manager.isUltraFocusActive())
+        assertFalse(manager.shouldBlockApps())
+        assertTrue(manager.canQuitUltraFocusNormally())
+        assertEquals(240, manager.getTodayDiaryEntry().coldTurkeyMinutes)
+    }
+
+    @Test
+    fun testBrowserSyncWithBlockedAppsAdultDomainsAndAutoBankingPause() {
+        val (manager, _, _) = createManager()
+
+        // Default auto-sync blocks YouTube & social websites in Chrome when native app is not allowed
+        val synced = manager.getEffectiveBlockedDomains(includeBlockedAppWebsites = true)
+        assertTrue(synced.contains("youtube.com"))
+        assertTrue(synced.contains("youtu.be"))
+        assertTrue(synced.contains("instagram.com"))
+
+        // If YouTube app is explicitly allowed, stop auto-blocking YouTube in Chrome unless manually added
+        assertTrue(manager.toggleAppAllowed("com.google.android.youtube"))
+        manager.removeBlockedDomain("youtube.com")
+        manager.removeBlockedDomain("youtu.be")
+        val afterAllowingYt = manager.getEffectiveBlockedDomains(includeBlockedAppWebsites = true)
+        assertFalse(afterAllowingYt.contains("youtube.com"))
+
+        // Adult site classifier covers extended explicit sites & titles
+        assertEquals("redgifs", AppBlockerAccessibilityService.findAdultDomainMatch("https://www.redgifs.com/watch/xyz"))
+        assertEquals("pornhub", AppBlockerAccessibilityService.findAdultDomainMatch("Pornhub - Free Videos"))
+        assertNull(AppBlockerAccessibilityService.findAdultDomainMatch("https://developer.android.com"))
+
+        // UPI / banking package detection enables automatic Accessibility pause on launch
+        assertTrue(manager.isAutoPauseShieldForBankingEnabled())
+        assertTrue(manager.isBankingOrUpiPackage("in.org.npci.upiapp"))
+        assertTrue(manager.isBankingOrUpiPackage("com.phonepe.app"))
+        assertTrue(manager.isBankingOrUpiPackage("com.snapwork.hdfc"))
+        assertFalse(manager.isBankingOrUpiPackage("com.instagram.android"))
+    }
+
+    @Test
+    fun testCustomBlockedDomainsDefaultEnabledAndBoundarySafeMatching() {
+        val (manager, _, _) = createManager()
+
+        // Custom blocked websites must work out of the box outside Focus Mode as well
+        assertTrue(manager.isAlwaysBlockDomainsEnabled())
+        assertTrue(manager.addBlockedDomain("https://www.Example.org:8443/feed?x=1#top"))
+        assertTrue(manager.getBlockedDomains().contains("example.org"))
+
+        val blocked = setOf("reddit.com", "x.com", "youtube.com", "example.org")
+
+        // Chrome omnibox displays bare hosts or full URLs cleanly; subdomains & paths match
+        assertEquals("reddit.com", AppBlockerAccessibilityService.matchesBlockedDomain("reddit.com", blocked, false))
+        assertEquals("reddit.com", AppBlockerAccessibilityService.matchesBlockedDomain("https://old.reddit.com/r/android", blocked, false))
+        assertEquals("youtube.com", AppBlockerAccessibilityService.matchesBlockedDomain("m.youtube.com/watch?v=123", blocked, false))
+        assertEquals("x.com", AppBlockerAccessibilityService.matchesBlockedDomain("https://x.com/home", blocked, false))
+
+        // Must never false-positive on substrings like netflix.com ("x.com") or search queries on Google
+        assertNull(AppBlockerAccessibilityService.matchesBlockedDomain("netflix.com", blocked, false))
+        assertNull(AppBlockerAccessibilityService.matchesBlockedDomain("https://www.google.com/search?q=reddit.com", blocked, false))
+        assertNull(AppBlockerAccessibilityService.matchesBlockedDomain("reddit com", blocked, false))
+        assertNull(AppBlockerAccessibilityService.matchesBlockedDomain("Search Google or type URL", blocked, false))
+
+        // Tab-close menu detection must close only the current blocked tab, never all open tabs
+        assertTrue(AppBlockerAccessibilityService.isSingleTabCloseMenuLabel("Close tab", null))
+        assertTrue(AppBlockerAccessibilityService.isSingleTabCloseMenuLabel(null, "Close current tab"))
+        assertFalse(AppBlockerAccessibilityService.isSingleTabCloseMenuLabel("Close all tabs", null))
+        assertFalse(AppBlockerAccessibilityService.isSingleTabCloseMenuLabel("Close incognito tabs", null))
+        assertFalse(AppBlockerAccessibilityService.isSingleTabCloseMenuLabel("New tab", null))
+    }
+
+    @Test
+    fun testBidirectionalDomainAppSyncNormal20mCapAndHolidayTravelRelaxation() {
+        val (manager, _, advanceTime) = createManager(initialTimeMillis = 1_700_000_000_000L)
+
+        // Pre-seeded blocked websites block their companion native apps across Normal & Focus modes
+        assertEquals("reddit.com", manager.getDomainBlockingAppReason("com.reddit.frontpage"))
+        assertEquals("youtube.com", manager.getDomainBlockingAppReason("com.google.android.youtube"))
+        assertEquals("instagram.com", manager.getDomainBlockingAppReason("com.instagram.android"))
+
+        // Adding netflix.com blocks BOTH Netflix web & native Netflix app; adding crunchyroll.com syncs by token too
+        assertTrue(manager.addBlockedDomain("https://www.netflix.com/browse"))
+        assertEquals("netflix.com", manager.getDomainBlockingAppReason("com.netflix.mediaclient"))
+        assertTrue(manager.addBlockedDomain("crunchyroll.com"))
+        assertEquals("crunchyroll.com", manager.getDomainBlockingAppReason("com.crunchyroll.crunchyroid"))
+
+        // Browsers & system/UPI utilities are never blocked as synced companion apps
+        assertNull(manager.getDomainBlockingAppReason("com.android.chrome"))
+        assertNull(manager.getDomainBlockingAppReason("in.org.npci.upiapp"))
+
+        // Normal Mode enforces automatic 20m quick-use budget on pre-decided leisure apps not on site blocklist
+        assertEquals(20, manager.getNormalModeAppCapMinutes())
+        val hotstarCap = manager.getEffectiveAppDailyCap("in.startv.hotstar")
+        assertNotNull(hotstarCap)
+        assertEquals(20, hotstarCap?.maxMinutesPerDay)
+        manager.addAppMinutesUsed("in.startv.hotstar", 19)
+        assertNull(manager.getAppDailyCapBreachReason("in.startv.hotstar", isNewEntry = true))
+        manager.addAppMinutesUsed("in.startv.hotstar", 1)
+        assertNotNull(manager.getAppDailyCapBreachReason("in.startv.hotstar", isNewEntry = false))
+
+        // Removing netflix.com lifts domain->app block and leaves Netflix with 20m Normal quick-use cap
+        manager.removeBlockedDomain("netflix.com")
+        assertNull(manager.getDomainBlockingAppReason("com.netflix.mediaclient"))
+        assertEquals(20, manager.getEffectiveAppDailyCap("com.netflix.mediaclient")?.maxMinutesPerDay)
+
+        // Installed distraction scanner produces focus-first advice per app
+        val detected = manager.getDetectedDistractionAppsOnDevice(
+            listOf(
+                "com.reddit.frontpage" to "Reddit",
+                "in.startv.hotstar" to "JioHotstar",
+                "com.android.chrome" to "Chrome"
+            )
+        )
+        assertEquals(2, detected.size)
+        val redditSummary = detected.first { it.packageName == "com.reddit.frontpage" }
+        assertTrue(redditSummary.isHardBlocked)
+        assertTrue(redditSummary.statusLabel.contains("reddit.com"))
+        val hotstarSummary = detected.first { it.packageName == "in.startv.hotstar" }
+        assertFalse(hotstarSummary.isHardBlocked)
+        assertTrue(hotstarSummary.statusLabel.contains("20m/day"))
+
+        // Holiday Mode relaxes domain->app blocks & 20m Normal caps only when planned >= 1 day in advance
+        manager.setHolidayMasterEnabled(true)
+        manager.setHolidayManualEnabled(true)
+        assertFalse("Same-day holiday toggle must not relax blocks immediately today", manager.isHolidayToday())
+        val advanceOneDay = 24L * 60L * 60L * 1000L
+        advanceTime(advanceOneDay)
+        assertTrue(manager.isHolidayToday())
+        assertNull(manager.getDomainBlockingAppReason("com.reddit.frontpage"))
+        assertNull(manager.getAppDailyCapBreachReason("in.startv.hotstar", isNewEntry = true))
+        manager.setHolidayMasterEnabled(false)
+
+        // Travel Mode also relaxes domain->app blocks and 20m Normal caps
+        assertTrue(manager.activateTravelMode(2))
+        assertNull(manager.getDomainBlockingAppReason("com.reddit.frontpage"))
+        assertNull(manager.getAppDailyCapBreachReason("in.startv.hotstar", isNewEntry = true))
+    }
+
+    @Test
+    fun testOneDayAheadHolidayLockCalendarFilterAndLimitFreeTravel() {
+        val (manager, _, advanceTime) = createManager(initialTimeMillis = 1_700_000_000_000L)
+
+        // Attempt to plan today explicitly must fail; tomorrow succeeds
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+        val todayStr = fmt.format(java.util.Date(1_700_000_000_000L))
+        val tomorrowStr = manager.getTomorrowDateString()
+        manager.setHolidayMasterEnabled(true)
+        assertFalse(manager.scheduleHolidayDate(todayStr))
+        assertTrue(manager.scheduleHolidayDate(tomorrowStr))
+        assertFalse(manager.isHolidayToday())
+
+        // Enabling weekly schedule today cannot grant same-day Holiday even if all weekdays are enabled
+        manager.setHolidayScheduledDays(setOf(1, 2, 3, 4, 5, 6, 7))
+        manager.setHolidayAutoScheduleEnabled(true)
+        assertFalse(manager.isHolidayToday())
+
+        // Advancing 24h activates tomorrow's planned holiday cleanly
+        advanceTime(24L * 60L * 60L * 1000L)
+        assertTrue(manager.isHolidayToday())
+
+        // Calendar holiday detector treats official Google holiday calendars & all-day holiday events accurately
+        assertTrue(
+            CalendarHolidayHelper.isHolidayCalendarOrTitle(
+                calendarName = "Holidays in India",
+                ownerAccount = "en.indian#holiday@group.v.calendar.google.com",
+                title = "Republic Day",
+                isAllDay = true
+            )
+        )
+        assertTrue(
+            CalendarHolidayHelper.isHolidayCalendarOrTitle(
+                calendarName = "Personal",
+                ownerAccount = "user@gmail.com",
+                title = "Diwali Holiday",
+                isAllDay = true
+            )
+        )
+        assertFalse(
+            CalendarHolidayHelper.isHolidayCalendarOrTitle(
+                calendarName = "Work",
+                ownerAccount = "user@company.com",
+                title = "Sprint Planning",
+                isAllDay = false
+            )
+        )
+    }
+
+    @Test
+    fun testAntiUninstallSettingsGuardDetectsSelfAppInfoAndInstallerPrompts() {
+        val (manager, _, _) = createManager()
+
+        // Anti-Uninstall Guard defaults ON and cannot be disabled during active Focus / Cold Turkey
+        assertTrue(manager.isAntiUninstallGuardEnabled())
+        manager.startSession(25, strictMode = true)
+        assertFalse(manager.setAntiUninstallGuardEnabled(false))
+        assertTrue(manager.isAntiUninstallGuardEnabled())
+        manager.stopSession(force = true)
+
+        // When unlocked / idle, user can still toggle it inside GetBackToWork if genuinely desired
+        assertTrue(manager.setAntiUninstallGuardEnabled(false))
+        assertFalse(manager.isAntiUninstallGuardEnabled())
+        assertTrue(manager.setAntiUninstallGuardEnabled(true))
+
+        // Samsung/Android Settings -> App Info for GetBackToWork must trigger immediately
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.SubSettings",
+                headerAndBodyText = "App info GetBackToWork Notifications Permissions Open Uninstall Force stop",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false
+            )
+        )
+        // Package Installer & Home Launcher uninstall dialogs for GetBackToWork trigger too
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "android.app.AlertDialog",
+                headerAndBodyText = "GetBackToWork Do you want to uninstall this app? Cancel OK",
+                isSettingsPkg = false,
+                isInstallerPkg = true,
+                isLauncherPkg = false
+            )
+        )
+        // Launcher uninstall dialogs and Accessibility disable screens for GetBackToWork trigger too
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "androidx.appcompat.app.AlertDialog",
+                headerAndBodyText = "Uninstall GetBackToWork? Cancel Uninstall",
+                isSettingsPkg = false,
+                isInstallerPkg = false,
+                isLauncherPkg = true
+            )
+        )
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.SubSettings",
+                headerAndBodyText = "Installed apps GetBackToWork Use GetBackToWork On Shortcut",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false
+            )
+        )
+        // Samsung Accessibility separate package + Device Admin Deactivate vs Activate + Play Store + follow-up dialogs
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.samsung.accessibility.installedservice.InstalledServiceActivity",
+                headerAndBodyText = "Installed apps GetBackToWork On",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false,
+                packageName = "com.samsung.accessibility"
+            )
+        )
+        assertFalse(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.applications.specialaccess.deviceadmin.DeviceAdminAdd",
+                headerAndBodyText = "Device admin app GetBackToWork Anti-Uninstall Protection Cancel Activate",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false,
+                isDeviceAdminActive = false
+            )
+        )
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.applications.specialaccess.deviceadmin.DeviceAdminAdd",
+                headerAndBodyText = "Device admin app GetBackToWork Anti-Uninstall Protection Cancel Deactivate",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false,
+                isDeviceAdminActive = true
+            )
+        )
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "androidx.appcompat.app.AlertDialog",
+                headerAndBodyText = "This app is a device admin app and must be deactivated before uninstalling. Cancel Deactivate and uninstall",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false,
+                recentSelfAppInfoMsAgo = 1500L
+            )
+        )
+        assertTrue(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "android.app.AlertDialog",
+                headerAndBodyText = "GetBackToWork Uninstall this app? Cancel Uninstall",
+                isSettingsPkg = false,
+                isInstallerPkg = false,
+                isLauncherPkg = false,
+                isVendingPkg = true
+            )
+        )
+        // Other apps' App Info, Apps list browsing, and general Settings must NOT false-positive
+        assertFalse(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.SubSettings",
+                headerAndBodyText = "App info Spotify Notifications Permissions Uninstall Force stop",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false
+            )
+        )
+        assertFalse(
+            AppBlockerAccessibilityService.isSelfUninstallOrAppInfoScreen(
+                className = "com.android.settings.SubSettings",
+                headerAndBodyText = "Apps Amazon Chrome GetBackToWork Instagram 45 MB",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false
+            )
+        )
+    }
+
+    @Test
+    fun testEmergencyPassCannotBypassBankingPauseGuardOrFiltersInStrictAndUltraFocus() {
+        val (manager, _, _) = createManager()
+
+        // Outside locks, filters & banking pause are editable
+        assertTrue(manager.canPauseAccessibilityForBanking())
+        assertTrue(manager.setAntiUninstallGuardEnabled(false))
+        assertTrue(manager.setAntiUninstallGuardEnabled(true))
+        assertTrue(manager.setBlockIncognitoEnabled(true))
+        assertTrue(manager.setAdultFilterEnabled(true))
+        assertTrue(manager.setBlockShortsInFocus(true))
+        assertTrue(manager.setBlockShortsAlways(true))
+
+        // Start Strict Focus session and take a 5m Emergency Pass
+        manager.startSession(30, strictMode = true)
+        assertTrue(manager.activateEmergencyPass(5))
+        assertFalse(manager.shouldBlockApps())
+        assertTrue(manager.isSecurityLockActive())
+
+        // Emergency Pass must STILL prevent Banking Pause, Uninstall Guard disable, and weakening filters/domains
+        assertFalse(manager.canPauseAccessibilityForBanking())
+        assertFalse(manager.setAccessibilityPausedForBanking(true))
+        assertFalse(manager.setAntiUninstallGuardEnabled(false))
+        assertFalse(manager.setBlockIncognitoEnabled(false))
+        assertFalse(manager.setAdultFilterEnabled(false))
+        assertFalse(manager.setBlockShortsInFocus(false))
+        assertFalse(manager.setBlockShortsAlways(false))
+        assertFalse(manager.removeBlockedDomain("youtube.com"))
+        // Adding stricter blocked sites stays allowed even during lockdown
+        assertTrue(manager.addBlockedDomain("hackernews.com"))
+
+        // Clean up session, start Cold Turkey (Ultra Focus) + activate 30m emergency window
+        manager.stopSession(force = true)
+        manager.startUltraFocusNow(24)
+        assertTrue(manager.activateEmergency30mUsage())
+        assertTrue(manager.isTravelModeActive())
+        assertTrue(manager.isSecurityLockActive())
+
+        assertFalse(manager.canPauseAccessibilityForBanking())
+        assertFalse(manager.setAntiUninstallGuardEnabled(false))
+        assertFalse(manager.setBlockIncognitoEnabled(false))
+        assertFalse(manager.setAdultFilterEnabled(false))
+        assertFalse(manager.removeBlockedDomain("reddit.com"))
+    }
+
+    @Test
+    fun testCalendarAllDayHolidaysIncludedAcrossUtcMinusAndUtcPlusTimezones() {
+        val utcTz = java.util.TimeZone.getTimeZone("UTC")
+        // Tomorrow's Christmas all-day Google Calendar event starts 2026-12-25 00:00:00 UTC
+        val xmasUtcCal = java.util.Calendar.getInstance(utcTz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 25, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val xmasBeginUtcMillis = xmasUtcCal.timeInMillis
+
+        // Today's Dec 24 all-day event starts 2026-12-24 00:00:00 UTC
+        val dec24UtcCal = java.util.Calendar.getInstance(utcTz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 24, 0, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val dec24BeginUtcMillis = dec24UtcCal.timeInMillis
+
+        // Check across UTC-8 (Los Angeles), UTC-5 (New York), and UTC+5:30 (Kolkata)
+        for (tzId in listOf("America/Los_Angeles", "America/New_York", "Asia/Kolkata")) {
+            val tz = java.util.TimeZone.getTimeZone(tzId)
+            val localTomorrowMidnight = java.util.Calendar.getInstance(tz).apply {
+                set(2026, java.util.Calendar.DECEMBER, 25, 0, 0, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            val tomorrowRes = CalendarHolidayHelper.resolveUpcomingHolidayDateString(
+                beginMillis = xmasBeginUtcMillis,
+                isAllDay = true,
+                startMillis = localTomorrowMidnight,
+                todayDateStr = "2026-12-24",
+                localTimeZone = tz
+            )
+            assertEquals("Expected Dec 25 all-day holiday to survive in $tzId", "2026-12-25", tomorrowRes)
+
+            val todayRes = CalendarHolidayHelper.resolveUpcomingHolidayDateString(
+                beginMillis = dec24BeginUtcMillis,
+                isAllDay = true,
+                startMillis = localTomorrowMidnight,
+                todayDateStr = "2026-12-24",
+                localTimeZone = tz
+            )
+            assertNull("Expected Dec 24 today all-day event excluded in $tzId", todayRes)
+        }
+    }
+
+    @Test
+    fun testWorkProfileKeysAndMultiWindowSafeSettingsExemption() {
+        val personalKey = AppRepository.buildUniqueAppKey("com.slack", isWorkProfile = false, profileSerial = 0L)
+        val workKey = AppRepository.buildUniqueAppKey("com.slack", isWorkProfile = true, profileSerial = 10L)
+        assertTrue(personalKey != workKey)
+
+        // Safe Settings must not trigger generic multi-window kick when whitelisted apps or Settings are visible
+        val noViolation = AppBlockerAccessibilityService.findDisallowedVisibleWindowPackage(
+            visibleAppWindowPackages = listOf("com.android.settings"),
+            selfPackageName = "com.getbacktowork.focus",
+            isLauncherCheck = { false },
+            isAllowedCheck = { pkg -> pkg == "com.android.settings" }
+        )
+        assertNull(noViolation)
+
+        // Disallowed split-screen / PiP app alongside allowed app is still detected
+        val ytViolation = AppBlockerAccessibilityService.findDisallowedVisibleWindowPackage(
+            visibleAppWindowPackages = listOf("com.android.settings", "com.google.android.youtube"),
+            selfPackageName = "com.getbacktowork.focus",
+            isLauncherCheck = { false },
+            isAllowedCheck = { pkg -> pkg == "com.android.settings" }
+        )
+        assertEquals("com.google.android.youtube", ytViolation)
     }
 }

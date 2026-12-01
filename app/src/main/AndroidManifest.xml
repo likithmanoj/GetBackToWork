@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
 
     <!-- Scoped package visibility for Whitelist Picker and Home Launcher detection -->
     <queries>
@@ -73,7 +74,8 @@
             android:name=".ui.overlay.HolidayInterrupterActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.getbacktowork.focus.guard"
             android:theme="@style/Theme.GetBackToWork.FullscreenBlocking" />
 
         <!-- Mindful App Launch Cooldown Activity -->

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -93,22 +94,14 @@ class CooldownPromptActivity : ComponentActivity() {
     }
 
     private lateinit var sessionManager: FocusSessionManager
+    private var targetPackageState by mutableStateOf("")
+    private var promptGenerationState by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         sessionManager = FocusSessionManager.getInstance(this)
-        val targetPackage = intent?.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
-
-        val rawLabel = try {
-            val info = packageManager.getApplicationInfo(targetPackage, 0)
-            packageManager.getApplicationLabel(info).toString()
-        } catch (_: Exception) {
-            targetPackage.substringAfterLast(".").replaceFirstChar { it.uppercase() }
-        }
-        val appName = sessionManager.resolveAppName(targetPackage, rawLabel)
-        val todayUsage = sessionManager.getAppTodayUsage(targetPackage)
-        val dailyCap = sessionManager.getAppDailyCap(targetPackage)
+        updateTargetFromIntent(intent)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -118,7 +111,28 @@ class CooldownPromptActivity : ComponentActivity() {
 
         setContent {
             GetBackToWorkTheme {
+                val targetPackage = targetPackageState
+                val promptGeneration = promptGenerationState
+                val rawLabel = remember(targetPackage) {
+                    try {
+                        val info = packageManager.getApplicationInfo(targetPackage, 0)
+                        packageManager.getApplicationLabel(info).toString()
+                    } catch (_: Exception) {
+                        targetPackage.substringAfterLast(".").replaceFirstChar { it.uppercase() }
+                    }
+                }
+                val appName = remember(targetPackage, rawLabel, promptGeneration) {
+                    sessionManager.resolveAppName(targetPackage, rawLabel)
+                }
+                val todayUsage = remember(targetPackage, promptGeneration) {
+                    sessionManager.getAppTodayUsage(targetPackage)
+                }
+                val dailyCap = remember(targetPackage, promptGeneration) {
+                    sessionManager.getAppDailyCap(targetPackage)
+                }
+
                 CooldownPromptContent(
+                    promptGeneration = promptGeneration,
                     appName = appName,
                     waitSeconds = sessionManager.getCooldownSeconds().coerceAtLeast(5),
                     opensToday = todayUsage.opens,
@@ -128,16 +142,17 @@ class CooldownPromptActivity : ComponentActivity() {
                     lifeGoals = sessionManager.getLifeGoals(),
                     onPutPhoneDown = { goHome() },
                     onContinueToApp = { chosenMinutes, intention ->
+                        val activeTarget = targetPackageState
                         if (intention.isNotBlank()) {
                             sessionManager.saveReflection("$appName (${chosenMinutes}m): ${intention.trim()}")
                         }
-                        sessionManager.recordAppOpen(targetPackage)
-                        sessionManager.grantCooldownWindow(targetPackage, chosenMinutes)
-                        BlockingOverlayActivity.lastCooldownGrantPackage = targetPackage
+                        sessionManager.recordAppOpen(activeTarget)
+                        sessionManager.grantCooldownWindow(activeTarget, chosenMinutes)
+                        BlockingOverlayActivity.lastCooldownGrantPackage = activeTarget
                         BlockingOverlayActivity.lastCooldownGrantTime = System.currentTimeMillis()
                         BlockingOverlayActivity.lastLaunchedAllowedTime = System.currentTimeMillis()
                         try {
-                            val launch = packageManager.getLaunchIntentForPackage(targetPackage)
+                            val launch = packageManager.getLaunchIntentForPackage(activeTarget)
                             if (launch != null) {
                                 launch.flags = Intent.FLAG_ACTIVITY_NEW_TASK
                                 startActivity(launch)
@@ -149,6 +164,17 @@ class CooldownPromptActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        updateTargetFromIntent(intent)
+    }
+
+    private fun updateTargetFromIntent(intent: Intent?) {
+        targetPackageState = intent?.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
+        promptGenerationState += 1
     }
 
     override fun onResume() {
@@ -178,6 +204,7 @@ class CooldownPromptActivity : ComponentActivity() {
 
 @Composable
 private fun CooldownPromptContent(
+    promptGeneration: Int,
     appName: String,
     waitSeconds: Int,
     opensToday: Int,
@@ -188,12 +215,13 @@ private fun CooldownPromptContent(
     onPutPhoneDown: () -> Unit,
     onContinueToApp: (Int, String) -> Unit
 ) {
-    var secondsLeft by remember(waitSeconds) { mutableIntStateOf(waitSeconds) }
-    var selectedMinutes by remember { mutableIntStateOf(5) }
-    var intentionNote by remember { mutableStateOf("") }
+    var secondsLeft by remember(promptGeneration, waitSeconds) { mutableIntStateOf(waitSeconds) }
+    var selectedMinutes by remember(promptGeneration) { mutableIntStateOf(5) }
+    var intentionNote by remember(promptGeneration) { mutableStateOf("") }
     val isReady = secondsLeft <= 0
 
-    LaunchedEffect(waitSeconds) {
+    LaunchedEffect(promptGeneration, waitSeconds) {
+        secondsLeft = waitSeconds
         while (secondsLeft > 0) {
             delay(1000L)
             secondsLeft--
@@ -220,6 +248,7 @@ private fun CooldownPromptContent(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,

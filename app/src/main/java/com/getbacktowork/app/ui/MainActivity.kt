@@ -77,6 +77,7 @@ import com.getbacktowork.app.ui.screens.DiaryScreen
 import com.getbacktowork.app.ui.screens.PermissionsScreen
 import com.getbacktowork.app.ui.screens.TimerScreen
 import com.getbacktowork.app.ui.screens.WhitelistScreen
+import com.getbacktowork.app.ui.theme.BrandPrimary
 import com.getbacktowork.app.ui.theme.DarkBackground
 import com.getbacktowork.app.ui.theme.DarkSurface
 import com.getbacktowork.app.ui.theme.DarkSurfaceElevated
@@ -263,6 +264,8 @@ private fun FirstRunOnboardingDialog(
 
     val hasAccessibility = AppBlockerAccessibilityService.isAccessibilityServiceEnabled(context)
     val hasOverlay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(context) else true
+    val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+    val hasDeviceAdmin = dpm?.isAdminActive(AdminReceiver.getComponentName(context)) == true
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -369,6 +372,9 @@ private fun FirstRunOnboardingDialog(
                     }
 
                     1 -> {
+                        val detectedDistractions = remember {
+                            sessionManager.getDetectedDistractionAppsOnDevice()
+                        }
                         Text(
                             text = "Enable Local Shield",
                             color = TextPrimary,
@@ -377,12 +383,24 @@ private fun FirstRunOnboardingDialog(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "App blocking and Reels/Video counters run entirely on-device via Accessibility & Overlay.",
+                            text = "Because GetBackToWork is focus-first, distracting apps & websites block in Focus/Ultra and stay limited in Normal Mode (relaxed on Holiday & Travel).",
                             color = TextSecondary,
                             fontSize = 12.sp,
                             lineHeight = 18.sp
                         )
-                        Spacer(modifier = Modifier.height(14.dp))
+                        if (detectedDistractions.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            val previewNames = detectedDistractions.take(5).joinToString(", ") { it.appName }
+                            val suffix = if (detectedDistractions.size > 5) " +${detectedDistractions.size - 5} more" else ""
+                            Text(
+                                text = "Detected on phone: $previewNames$suffix (will be restricted unless allowed)",
+                                color = BrandPrimary,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = if (hasAccessibility) "✓ Accessibility Service Active" else "• Accessibility Service Required",
                             color = if (hasAccessibility) EmeraldMint else TextPrimary,
@@ -396,8 +414,15 @@ private fun FirstRunOnboardingDialog(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (hasDeviceAdmin) "✓ Anti-Uninstall Admin Active" else "• Anti-Uninstall Device Admin Recommended",
+                            color = if (hasDeviceAdmin) EmeraldMint else BrandPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                         Spacer(modifier = Modifier.height(16.dp))
-                        if (!hasAccessibility || !hasOverlay) {
+                        if (!hasAccessibility || !hasOverlay || !hasDeviceAdmin) {
                             OutlinedButton(
                                 onClick = {
                                     sessionManager.setOnboardingCompleted(true)

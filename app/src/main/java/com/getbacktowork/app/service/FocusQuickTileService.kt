@@ -7,7 +7,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import com.getbacktowork.app.data.FocusSessionManager
-import com.getbacktowork.app.ui.overlay.BlockingOverlayActivity
+import com.getbacktowork.app.ui.launcher.MinimalistHomeActivity
 
 class FocusQuickTileService : TileService() {
 
@@ -48,8 +48,8 @@ class FocusQuickTileService : TileService() {
             sessionManager.startSession(25, strictMode = true)
             Toast.makeText(this, "⚡ 25-Minute Focus Mode Activated!", Toast.LENGTH_SHORT).show()
 
-            // Immediately launch the full-screen Focus Workspace overlay & collapse QS panel
-            val overlayIntent = Intent(this, BlockingOverlayActivity::class.java).apply {
+            // Immediately transform the unified Minimalist Launcher & collapse QS panel
+            val overlayIntent = Intent(this, MinimalistHomeActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP

@@ -6,6 +6,7 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -47,6 +48,11 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var lastContentScanTimestamp: Long = 0L
     private var wasInShortsPlayer: Boolean = false
     private var lastShortSignature: String = ""
+    private var lastCountedShortSignature: String = ""
+    private var lastShortsSeenTimestamp: Long = 0L
+    private var lastShortsPackage: String = ""
+    private var nonShortsConfirmCount: Int = 0
+    private var firstNonShortsConfirmTimestamp: Long = 0L
     private var activeLongVideoPackage: String? = null
     private var lastLongVideoMinuteTimestamp: Long = 0L
     private var lastCooldownPromptPackage: String? = null
@@ -59,11 +65,24 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var lastScreenMinuteTimestamp: Long = 0L
     private var lastInterruptedTimestamp: Long = 0L
     private var lastSurgicalToastTimestamp: Long = 0L
+    private var lastBrowserBlockKey: String? = null
+    private var lastBrowserBlockTimestamp: Long = 0L
+    private var browserBlockInFlightUntil: Long = 0L
+    private var lastSettingsScanTimestamp: Long = 0L
+    private var lastUninstallBlockTimestamp: Long = 0L
+    private var lastSelfUninstallTouchTimestamp: Long = 0L
+    private val lastSettingsClassByPkg = mutableMapOf<String, String>()
+    private val lastBrowserUrlByPkg = mutableMapOf<String, String>()
+    private var trackedForegroundPkg: String? = null
+    private var trackedForegroundSinceMs: Long = 0L
+    private val appRemainderMsByPkg = mutableMapOf<String, Long>()
     private var reelsOverlay: ReelsFloatingCounterOverlay? = null
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
     private var tickerJob: Job? = null
     private var settingsCheckJob: Job? = null
+    private var trailingScanJob: Job? = null
+    private var browserCloseTabJob: Job? = null
 
     companion object {
         private const val TAG = "GetBackToWork"
@@ -102,22 +121,32 @@ class AppBlockerAccessibilityService : AccessibilityService() {
          */
         fun pauseForBanking(context: Context): Boolean {
             val sessionManager = FocusSessionManager.getInstance(context)
+            if (!sessionManager.canPauseAccessibilityForBanking()) {
+                return false
+            }
+            val service = activeInstance
+            if (service == null) {
+                sessionManager.setAccessibilityPausedForBanking(false)
+                cancelBankingPauseNotification(context)
+                return false
+            }
             if (!sessionManager.setAccessibilityPausedForBanking(true)) {
                 return false
             }
-            sessionManager.recordShieldDiagnostic(
-                "BANKING_PAUSE",
-                context.packageName,
-                "Accessibility disabled by user for UPI/banking"
-            )
-            postBankingPauseNotification(context)
-            val service = activeInstance
-            return if (service != null) {
+            return try {
                 service.disableSelf()
                 activeInstance = null
+                sessionManager.recordShieldDiagnostic(
+                    "BANKING_PAUSE",
+                    context.packageName,
+                    "Accessibility disabled by user for UPI/banking"
+                )
+                postBankingPauseNotification(context)
                 true
-            } else {
-                !isAccessibilityServiceEnabled(context)
+            } catch (_: Exception) {
+                sessionManager.setAccessibilityPausedForBanking(false)
+                cancelBankingPauseNotification(context)
+                false
             }
         }
 
@@ -173,8 +202,19 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         private val ADULT_DOMAINS = listOf(
             "pornhub", "xvideos", "xnxx", "redtube", "youporn",
             "erome", "onlyfans", "chaturbate", "cam4", "hentai",
-            "xhamster", "tube8", "beeg", "spankbang", "brazzers"
+            "xhamster", "tube8", "beeg", "spankbang", "brazzers",
+            "redgifs", "stripchat", "camsoda", "bongacams", "eporner",
+            "tnaflix", "drtuber", "xtube", "keezmovies", "motherless",
+            "nhentai", "rule34", "hanime", "missav", "javhd",
+            "hqporner", "daftsex", "sex.com", "txxx", "xnxx2"
         )
+
+        /** Checks whether a URL or page title contains a known explicit/adult domain signal. */
+        fun findAdultDomainMatch(urlOrTitle: String): String? {
+            val lower = urlOrTitle.lowercase().trim()
+            if (lower.isEmpty()) return null
+            return ADULT_DOMAINS.firstOrNull { lower.contains(it) }
+        }
 
         private val TAMPER_CLASS_KEYWORDS = listOf(
             "accessibility",
@@ -246,6 +286,111 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             return false
         }
 
+        /**
+         * Detects when Settings -> App Info for GetBackToWork, Package Installer uninstall confirmation
+         * for GetBackToWork, or Launcher uninstall prompt is open so it can be rejected immediately.
+         */
+        fun isSelfUninstallOrAppInfoScreen(
+            className: String,
+            headerAndBodyText: String,
+            isSettingsPkg: Boolean,
+            isInstallerPkg: Boolean,
+            isLauncherPkg: Boolean,
+            recentSelfAppInfoMsAgo: Long = Long.MAX_VALUE,
+            isDeviceAdminActive: Boolean = false,
+            packageName: String = "",
+            isVendingPkg: Boolean = false
+        ): Boolean {
+            val lowerClass = className.lowercase()
+            val lowerText = headerAndBodyText.lowercase()
+            val mentionsSelf = lowerText.contains("getbacktowork") ||
+                lowerText.contains("get back to work") ||
+                lowerText.contains("com.getbacktowork")
+
+            if (isInstallerPkg) {
+                val hasUninstallPrompt = lowerText.contains("uninstall") ||
+                    lowerText.contains("delete this app") ||
+                    lowerText.contains("remove this app") ||
+                    lowerText.contains("deactivate")
+                if (hasUninstallPrompt && (mentionsSelf || recentSelfAppInfoMsAgo in 0L..20_000L)) {
+                    return true
+                }
+                return mentionsSelf
+            }
+
+            if (isVendingPkg) {
+                val hasVendingUninstallPrompt = (lowerText.contains("uninstall") && lowerText.contains("cancel")) ||
+                    lowerText.contains("uninstall this app") ||
+                    lowerText.contains("deactivate")
+                return mentionsSelf && hasVendingUninstallPrompt
+            }
+
+            if (isLauncherPkg) {
+                return mentionsSelf && (
+                    lowerText.contains("uninstall getbacktowork") ||
+                        lowerText.contains("uninstall \"getbacktowork\"") ||
+                        ((lowerText.contains("uninstall") ||
+                            lowerText.contains("deactivate") ||
+                            lowerText.contains("delete this app") ||
+                            lowerText.contains("remove this app")) && lowerText.contains("cancel"))
+                    )
+            }
+
+            if (isSettingsPkg) {
+                if (lowerClass.contains("settingshomepageactivity")) return false
+
+                if (lowerClass.contains("deviceadmin") ||
+                    (lowerText.contains("device admin") &&
+                        (lowerText.contains("activate") || lowerText.contains("deactivate")) &&
+                        !lowerText.contains("deactivate and uninstall") &&
+                        !lowerText.contains("deactivate & uninstall") &&
+                        !lowerText.contains("is a device admin app"))
+                ) {
+                    if (!mentionsSelf) return false
+                    // Allow initial activation ("Activate") when Device Admin is not yet armed; block any deactivation or active-admin tamper.
+                    return isDeviceAdminActive || lowerText.contains("deactivate") || lowerText.contains("remove")
+                }
+
+                val hasUninstallConfirmDialog = lowerText.contains("deactivate and uninstall") ||
+                    lowerText.contains("deactivate & uninstall") ||
+                    lowerText.contains("is a device admin app") ||
+                    lowerText.contains("want to uninstall") ||
+                    ((lowerText.contains("uninstall this app") ||
+                        lowerText.contains("deactivate") ||
+                        (lowerText.contains("uninstall") && !lowerText.contains("anti-uninstall"))) &&
+                        lowerText.contains("cancel"))
+                if (hasUninstallConfirmDialog && (mentionsSelf || recentSelfAppInfoMsAgo in 0L..20_000L)) {
+                    return true
+                }
+
+                if (!mentionsSelf) return false
+
+                val isSamsungAccessibilityPkg = packageName.lowercase().startsWith("com.samsung.accessibility")
+                val isAppInfoClass = lowerClass.contains("appinfo") ||
+                    lowerClass.contains("installedappdetails") ||
+                    lowerClass.contains("applicationdetails") ||
+                    lowerClass.contains("accessibility") ||
+                    isSamsungAccessibilityPkg
+                val isAppInfoOrTamperScreen = lowerText.contains("app info") ||
+                    lowerText.contains("application info") ||
+                    lowerText.contains("uninstall") ||
+                    lowerText.contains("force stop") ||
+                    lowerText.contains("deactivate") ||
+                    lowerText.contains("device admin") ||
+                    lowerText.contains("use getbacktowork") ||
+                    lowerText.contains("installed apps") ||
+                    lowerText.contains("installed services") ||
+                    lowerText.contains("downloaded services")
+                val isPermittedSubscreenOnly =
+                    !isAppInfoClass &&
+                        !isAppInfoOrTamperScreen &&
+                        (lowerText.contains("battery usage") || lowerText.contains("allow restricted settings"))
+                return (isAppInfoClass || isAppInfoOrTamperScreen) && !isPermittedSubscreenOnly
+            }
+
+            return false
+        }
+
         private val YT_PLAYER_IDS = listOf(
             "reel_recycler", "reel_player_page_container", "reel_player_overlay",
             "reel_watch_fragment_root", "reel_watch_player", "shorts_container",
@@ -302,9 +447,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     val hasWatchLabel = lowerLabels.any {
                         it.contains("enter fullscreen") ||
                             it.contains("exit fullscreen") ||
-                            it.contains("pause video") ||
-                            it.contains("play video") ||
-                            it.contains("playback speed")
+                            it.contains("playback speed") ||
+                            it.contains("minimize player")
                     }
                     val isHomeSearch = lowerLabels.any { it.contains("search youtube") } && !hasWatchLabel
                     hasWatchLabel || (hasWatchId && !isHomeSearch)
@@ -355,13 +499,16 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     if (lowerIds.any { id -> IG_REELS_IDS.any { target -> id.contains(target) } }) {
                         return true
                     }
+                    val notFeedOrDm = lowerLabels.none {
+                        it.contains("your story") || it.contains("search and explore")
+                    }
+                    if (notFeedOrDm && lowerIds.any { it.contains("clips_") || it.contains("reels_") }) {
+                        return true
+                    }
                     val hasAudioCue = lowerLabels.any {
                         it.contains("original audio") || it.contains("use audio") || it.contains("reels camera")
                     }
                     val hasReelsActions = lowerLabels.any { it.contains("like") } && lowerLabels.any { it.contains("comment") }
-                    val notFeedOrDm = lowerLabels.none {
-                        it.contains("your story") || it.contains("search and explore")
-                    }
                     hasAudioCue && hasReelsActions && notFeedOrDm
                 }
                 "com.facebook.katana", "com.facebook.lite" -> {
@@ -464,6 +611,47 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             }
         }
 
+        private val BROWSER_URL_BAR_VIEW_IDS = listOf(
+            "com.android.chrome:id/url_bar",
+            "com.chrome.beta:id/url_bar",
+            "com.chrome.dev:id/url_bar",
+            "com.chrome.canary:id/url_bar",
+            "com.android.chrome:id/search_box_text",
+            "com.sec.android.app.sbrowser:id/location_bar_edit_text",
+            "com.sec.android.app.sbrowser.beta:id/location_bar_edit_text",
+            "com.brave.browser:id/url_bar",
+            "org.mozilla.firefox:id/url_bar_title",
+            "org.mozilla.firefox:id/mozac_browser_toolbar_url_view",
+            "com.microsoft.emmx:id/url_bar",
+            "com.opera.browser:id/url_field",
+            "com.duckduckgo.mobile.android/omnibarTextInput".replace("/", ":id/"),
+            "com.vivaldi.browser:id/url_bar",
+            "com.kiwibrowser.browser:id/url_bar"
+        )
+
+        /** Extracts normalized lowercase host from a browser URL bar string, ignoring multi-word searches. */
+        fun extractNormalizedHost(url: String?): String? {
+            val raw = url?.trim()?.lowercase().orEmpty()
+            if (raw.isEmpty()) return null
+            if (raw.contains(" ") && !raw.startsWith("http://") && !raw.startsWith("https://")) {
+                return null
+            }
+            val withoutScheme = raw
+                .removePrefix("view-source:")
+                .removePrefix("https://")
+                .removePrefix("http://")
+            val authority = withoutScheme.substringAfter("@", withoutScheme)
+            val host = authority
+                .substringBefore("/")
+                .substringBefore("?")
+                .substringBefore("#")
+                .substringBefore(":")
+                .removePrefix("www.")
+                .trimEnd('.')
+            if (host.isEmpty() || !host.contains(".")) return null
+            return host
+        }
+
         fun matchesBlockedDomain(
             url: String?,
             blockedDomains: Collection<String>,
@@ -471,23 +659,43 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         ): String? {
             val lowerUrl = url?.lowercase()?.trim().orEmpty()
             if (lowerUrl.isEmpty()) return null
+            val host = extractNormalizedHost(lowerUrl)
             if (blockShortUrls && (
                 lowerUrl.contains("/shorts") ||
                     lowerUrl.contains("/reel") ||
                     lowerUrl.contains("/reels") ||
-                    lowerUrl.contains("tiktok.com") ||
-                    lowerUrl.contains("snapchat.com/spotlight")
+                    host == "tiktok.com" ||
+                    host?.endsWith(".tiktok.com") == true ||
+                    (host?.endsWith("snapchat.com") == true && lowerUrl.contains("/spotlight"))
                 )
             ) {
                 return "short-form video"
             }
             for (rawDomain in blockedDomains) {
-                val domain = rawDomain.lowercase().trim()
-                if (domain.isNotEmpty() && lowerUrl.contains(domain)) {
+                val domain = rawDomain.lowercase().trim().removePrefix("www.")
+                if (domain.isEmpty()) continue
+                if (domain.contains("/")) {
+                    val domainHost = domain.substringBefore("/")
+                    val domainPath = "/" + domain.substringAfter("/")
+                    if (host != null && (host == domainHost || host.endsWith(".$domainHost")) && lowerUrl.contains(domainPath)) {
+                        return domain
+                    }
+                } else if (host != null && (host == domain || host.endsWith(".$domain"))) {
                     return domain
                 }
             }
             return null
+        }
+
+        /** Matches singular tab-close menu items while rejecting plural "Close all tabs" actions. */
+        fun isSingleTabCloseMenuLabel(text: String?, contentDesc: String?): Boolean {
+            for (raw in listOf(text, contentDesc)) {
+                val normalized = raw?.trim()?.lowercase()?.replace(Regex("\\s+"), " ").orEmpty()
+                if (normalized == "close tab" || normalized == "close current tab") {
+                    return true
+                }
+            }
+            return false
         }
 
         /**
@@ -510,6 +718,59 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             }
             return null
         }
+
+        /** Packages representing edge bars, payment swipe hints, or floating OS overlays rather than foreground app switches. */
+        fun isTransientOverlayPackage(packageName: String): Boolean {
+            val lower = packageName.lowercase()
+            return lower == "com.android.systemui" ||
+                lower == "com.samsung.android.spay.pay.hintservice" ||
+                lower.contains("spay.pay.hintservice") ||
+                lower.contains("cocktailbarservice") ||
+                lower.contains("honeyspace.edge") ||
+                lower.contains("edgescreen") ||
+                lower.contains("aodservice") ||
+                lower.contains("screenshot") ||
+                lower.contains("bixby")
+        }
+
+        /**
+         * Determines whether the Shorts/Reels overlay should genuinely hide inside the same app.
+         * Never hides on sparse/partial frames; requires >= 2 full-tree non-Shorts confirmations
+         * spaced >= 900ms apart (or an unambiguous DMs/Search/Subscriptions view).
+         */
+        fun evaluateNonShortsExit(
+            sameShortsApp: Boolean,
+            wasInShortsPlayer: Boolean,
+            isShortCandidate: Boolean,
+            isSwitchToOtherApp: Boolean,
+            hasRichTree: Boolean,
+            explicitlySafeNonShortsTab: Boolean,
+            prevConfirmCount: Int,
+            firstConfirmTs: Long,
+            nowMs: Long
+        ): Triple<Boolean, Int, Long> {
+            if (!isShortCandidate || isSwitchToOtherApp || !sameShortsApp) {
+                return Triple(true, 0, 0L)
+            }
+            if (!wasInShortsPlayer) {
+                return Triple(true, 0, 0L)
+            }
+            if (!hasRichTree) {
+                // Sparse/partial subtree update while playing video: keep existing confirmation state untouched
+                return Triple(false, prevConfirmCount, firstConfirmTs)
+            }
+            if (explicitlySafeNonShortsTab) {
+                return Triple(true, 0, 0L)
+            }
+            val nextCount = prevConfirmCount + 1
+            val anchorTs = if (firstConfirmTs > 0L) firstConfirmTs else nowMs
+            val confirmed = nextCount >= 2 && (nowMs - anchorTs) >= 900L
+            return if (confirmed) {
+                Triple(true, 0, 0L)
+            } else {
+                Triple(false, nextCount, anchorTs)
+            }
+        }
     }
 
     override fun onCreate() {
@@ -526,6 +787,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         activeInstance = this
         sessionManager.setAccessibilityPausedForBanking(false)
         cancelBankingPauseNotification(this)
+        Log.i(TAG, "SHIELD_CONNECTED: antiUninstall=${sessionManager.isAntiUninstallGuardEnabled()} blocking=${sessionManager.shouldBlockApps()}")
         sessionManager.recordShieldDiagnostic(
             "SHIELD_ACTIVE",
             packageName,
@@ -546,6 +808,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
         tickerJob?.cancel()
         settingsCheckJob?.cancel()
+        trailingScanJob?.cancel()
+        browserCloseTabJob?.cancel()
         serviceScope.cancel()
         reelsOverlay?.destroy()
         reelsOverlay = null
@@ -566,6 +830,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 val isInteractive = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
                 val now = System.currentTimeMillis()
                 if (!isInteractive) {
+                    flushTrackedForegroundAppMinutes(null, now)
                     lastForegroundTimestamp = now
                     lastScreenMinuteTimestamp = now
                     lastLongVideoMinuteTimestamp = now
@@ -574,6 +839,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     lastTrackedIdleApp = null
                     reelsOverlay?.hide()
                 } else {
+                    flushTrackedForegroundAppMinutes(trackedForegroundPkg, now)
                     if (sessionManager.shouldBlockApps()) {
                         checkMultiWindowViolationDuringFocus()
                     }
@@ -588,9 +854,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         if (!inBlockingMode && !isSelf) {
                             val isDistracting = fgApp != null && (isLeisureApp(fgApp) || isBrowserApp(fgApp))
                             sessionManager.addScreenMinutesUsed(elapsedScreenMins, isDistracting = isDistracting)
-                            if (fgApp != null && !sessionManager.isSystemFrameworkOrInputService(fgApp) && !isLauncher(fgApp)) {
-                                sessionManager.addAppMinutesUsed(fgApp, elapsedScreenMins)
-                            }
                             if (sessionManager.isTravelModeActive()) {
                                 sessionManager.addTravelScreenMinutesUsed(elapsedScreenMins)
                                 if (sessionManager.isTravelLifeReminderDue()) {
@@ -609,10 +872,24 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         !BlockingOverlayActivity.isCooldownPromptVisible &&
                         isActiveRootPackage(activeIdlePkg)
                     ) {
-                        val capBreach = sessionManager.getAppDailyCapBreachReason(activeIdlePkg, isNewEntry = false)
-                        if (capBreach != null) {
+                        val domainBlock = sessionManager.getDomainBlockingAppReason(activeIdlePkg)
+                        val capBreach = if (domainBlock == null) {
+                            sessionManager.getAppDailyCapBreachReason(activeIdlePkg, isNewEntry = false)
+                        } else null
+                        if (domainBlock != null) {
+                            sessionManager.recordShieldDiagnostic("DOMAIN_APP_BLOCK", activeIdlePkg, "Blocked with site ($domainBlock)")
+                            launchPackageInterrupter(
+                                packageName = activeIdlePkg,
+                                mode = HolidayInterrupterActivity.MODE_BLOCKED_APP,
+                                reason = "$domainBlock is on your blocklist"
+                            )
+                        } else if (capBreach != null) {
                             sessionManager.recordShieldDiagnostic("APP_DAILY_CAP", activeIdlePkg, capBreach)
-                            triggerAppCapInterrupter(activeIdlePkg, capBreach)
+                            launchPackageInterrupter(
+                                packageName = activeIdlePkg,
+                                mode = HolidayInterrupterActivity.MODE_APP_CAP,
+                                reason = capBreach
+                            )
                         } else if (sessionManager.isCooldownRequiredForPackage(activeIdlePkg) &&
                             (now - lastCooldownPromptTimestamp > 8000L)
                         ) {
@@ -678,23 +955,66 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 if (checkMultiWindowViolationDuringFocus()) return
             } else {
                 for (visiblePkg in getVisibleApplicationWindowPackages()) {
+                    val domainBlock = sessionManager.getDomainBlockingAppReason(visiblePkg)
+                    if (domainBlock != null) {
+                        sessionManager.recordShieldDiagnostic("DOMAIN_APP_BLOCK", visiblePkg, "Floating/PiP blocked alongside site ($domainBlock)")
+                        launchPackageInterrupter(
+                            packageName = visiblePkg,
+                            mode = HolidayInterrupterActivity.MODE_BLOCKED_APP,
+                            reason = "$domainBlock is on your blocklist"
+                        )
+                        return
+                    }
                     val capBreach = sessionManager.getAppDailyCapBreachReason(visiblePkg, isNewEntry = false)
                     if (capBreach != null) {
                         sessionManager.recordShieldDiagnostic("APP_DAILY_CAP", visiblePkg, "Floating/PiP cap: $capBreach")
-                        triggerAppCapInterrupter(visiblePkg, capBreach)
+                        launchPackageInterrupter(
+                            packageName = visiblePkg,
+                            mode = HolidayInterrupterActivity.MODE_APP_CAP,
+                            reason = capBreach
+                        )
                         return
                     }
                 }
             }
+            // Window-change notifications (including our own floating overlay updates) don't carry
+            // reliable foreground content trees; prevent overlay re-evaluation & flicker here.
+            return
         }
 
         val packageName = event.packageName?.toString() ?: return
 
-        // 1. Ignore our own app & overlay
-        if (packageName == applicationContext.packageName) return
+        // 1. Ignore our own floating overlays; only update foreground / hide Shorts pill when our real Activity opens
+        if (packageName == applicationContext.packageName) {
+            val className = event.className?.toString().orEmpty()
+            val isAppActivity = className.startsWith("com.getbacktowork.app.")
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && isAppActivity) {
+                val nowSelf = System.currentTimeMillis()
+                flushTrackedForegroundAppMinutes(null, nowSelf)
+                lastForegroundApp = packageName
+                lastForegroundTimestamp = nowSelf
+                wasInShortsPlayer = false
+                lastShortSignature = ""
+                nonShortsConfirmCount = 0
+                firstNonShortsConfirmTimestamp = 0L
+                activeLongVideoPackage = null
+                reelsOverlay?.hide()
+                if (className.contains("MinimalistHomeActivity")) {
+                    lastTrackedIdleApp = null
+                }
+            }
+            return
+        }
 
         // 2. Always ignore System UI (status bar, volume dialog, notification shade)
         if (packageName == "com.android.systemui") return
+
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            flushTrackedForegroundAppMinutes(
+                nextPackage = if (isLauncher(packageName) || sessionManager.isSystemFrameworkOrInputService(packageName)) null else packageName,
+                now = System.currentTimeMillis()
+            )
+        }
 
         // -------------------------------------------------------------
         // 3. CHECK HIGH FOCUS & ULTRA FOCUS LOCKS
@@ -707,13 +1027,16 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 lastForegroundApp = packageName
                 lastForegroundTimestamp = System.currentTimeMillis()
             }
-            // Smart Settings / Package Installer Guard (check both window transitions & Settings scroll)
+            // Smart Settings / Package Installer Guard (check window transitions, content churn & scroll)
             if (isAlwaysBlockedInstallerOrSecurity(packageName)) {
-                if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                    (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive())
+                if ((eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                        eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) &&
+                    (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive() || sessionManager.isAntiUninstallGuardEnabled())
                 ) {
                     Log.d(TAG, "Blocking package installer / OEM cleaner during active focus: $packageName")
                     sessionManager.recordShieldDiagnostic("SETTINGS_TAMPER", packageName, "Blocked installer/cleaner")
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    showToastThrottled("Error: GetBackToWork cannot be uninstalled.")
                     blockApp(packageName, isSettingsAttempt = true)
                 }
                 return
@@ -721,8 +1044,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
             if (isSystemSettingsPackage(packageName)) {
                 if ((eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                        eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) &&
-                    (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive())
+                        eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+                        eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) &&
+                    (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive() || sessionManager.isAntiUninstallGuardEnabled())
                 ) {
                     evaluateSettingsTamper(packageName, event)
                 }
@@ -755,19 +1079,92 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             if (isShortFormCandidateApp(packageName) || isBrowserApp(packageName)) {
                 val nowMs = System.currentTimeMillis()
                 if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-                    nowMs - lastContentScanTimestamp < 250L
+                    nowMs - lastContentScanTimestamp < 200L
                 ) {
+                    scheduleTrailingTreeScan(packageName)
                     return
                 }
                 lastContentScanTimestamp = nowMs
                 val treeInfo = inspectActiveAppTree(packageName, event)
+                if (checkBrowserGuardsWithTree(packageName, treeInfo, enforceFocusDomainBlock = true)) {
+                    return
+                }
                 checkSurgicalShortsOrReels(packageName, treeInfo)
-                checkBrowserGuardsWithTree(packageName, treeInfo, enforceFocusDomainBlock = true)
             }
             return
         }
 
-        // Per-App Daily Caps & ScreenZen Mindful Open Cooldown in Everyday / No Mode
+        // Unconditional Anti-Uninstall Guard across Normal, Holiday & Travel modes when enabled
+        if (sessionManager.isAntiUninstallGuardEnabled()) {
+            val isSettingsPkg = isSystemSettingsPackage(packageName)
+            val isInstallerPkg = isPackageInstallerPackage(packageName)
+            val isLauncherPkg = isLauncher(packageName)
+            val isVendingPkg = packageName == "com.android.vending"
+            if (isSettingsPkg || isInstallerPkg || isLauncherPkg || isVendingPkg) {
+                val rawClassName = event.className?.toString().orEmpty()
+                if ((isSettingsPkg || isInstallerPkg) &&
+                    eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    rawClassName.isNotEmpty()
+                ) {
+                    lastSettingsClassByPkg[packageName] = rawClassName
+                }
+                val effectiveClassName = if (
+                    (isSettingsPkg || isInstallerPkg) &&
+                    eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    (rawClassName.isEmpty() ||
+                        rawClassName.startsWith("android.widget.") ||
+                        rawClassName.startsWith("androidx.") ||
+                        rawClassName.startsWith("com.android.internal."))
+                ) {
+                    lastSettingsClassByPkg[packageName].orEmpty().ifEmpty { rawClassName }
+                } else {
+                    rawClassName
+                }
+
+                val nowGuard = System.currentTimeMillis()
+                val shouldInspectGuard = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+                    eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+                    (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && nowGuard - lastSettingsScanTimestamp >= 180L)
+                if (shouldInspectGuard) {
+                    lastSettingsScanTimestamp = nowGuard
+                    if (evaluateUninstallProtectionOutsideFocus(
+                            packageName = packageName,
+                            event = event,
+                            effectiveClassName = effectiveClassName,
+                            isSettingsPkg = isSettingsPkg,
+                            isInstallerPkg = isInstallerPkg,
+                            isLauncherPkg = isLauncherPkg,
+                            isVendingPkg = isVendingPkg
+                        )
+                    ) {
+                        return
+                    }
+                } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                    (isSettingsPkg || isInstallerPkg || isVendingPkg) &&
+                    settingsCheckJob?.isActive != true
+                ) {
+                    val eventTitle = event.text.joinToString(" ") { it?.toString().orEmpty() }
+                    settingsCheckJob = serviceScope.launch {
+                        delay(220L)
+                        if (!sessionManager.shouldBlockApps() && sessionManager.isAntiUninstallGuardEnabled()) {
+                            checkUninstallProtectionWindow(
+                                packageName = packageName,
+                                className = effectiveClassName,
+                                eventTitle = eventTitle,
+                                isSettingsPkg = isSettingsPkg,
+                                isInstallerPkg = isInstallerPkg,
+                                isLauncherPkg = isLauncherPkg,
+                                isVendingPkg = isVendingPkg,
+                                event = null
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Normal Mode: Blocked Website<->App sync, 20m quick-use caps & ScreenZen Cooldown (relaxed on Holiday & Travel)
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val nowMs = System.currentTimeMillis()
             if (isLauncher(packageName)) {
@@ -776,11 +1173,29 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 !isSystemSettingsPackage(packageName) &&
                 !isAlwaysBlockedInstallerOrSecurity(packageName)
             ) {
+                val blockedByDomain = sessionManager.getDomainBlockingAppReason(packageName)
+                if (blockedByDomain != null) {
+                    sessionManager.recordShieldDiagnostic(
+                        "DOMAIN_APP_BLOCK",
+                        packageName,
+                        "Blocked alongside site ($blockedByDomain)"
+                    )
+                    launchPackageInterrupter(
+                        packageName = packageName,
+                        mode = HolidayInterrupterActivity.MODE_BLOCKED_APP,
+                        reason = "$blockedByDomain is on your blocklist"
+                    )
+                    return
+                }
                 val isNewEntry = packageName != lastTrackedIdleApp
                 val breachReason = sessionManager.getAppDailyCapBreachReason(packageName, isNewEntry = isNewEntry)
                 if (breachReason != null) {
                     sessionManager.recordShieldDiagnostic("APP_DAILY_CAP", packageName, breachReason)
-                    triggerAppCapInterrupter(packageName, breachReason)
+                    launchPackageInterrupter(
+                        packageName = packageName,
+                        mode = HolidayInterrupterActivity.MODE_APP_CAP,
+                        reason = breachReason
+                    )
                     return
                 }
                 if (sessionManager.isCooldownRequiredForPackage(packageName) &&
@@ -806,8 +1221,12 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Non-blocking fast exit for background content churn in non-media apps
+        // Non-blocking fast exit for background content churn & transient OS overlays/IMEs
+        if (isTransientOverlayPackage(packageName) || sessionManager.isSystemFrameworkOrInputService(packageName)) {
+            return
+        }
         val isHoliday = sessionManager.isHolidayToday()
+        val isRelaxedMode = isHoliday || sessionManager.isTravelModeActive()
         val isShortCandidate = isShortFormCandidateApp(packageName)
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && !isShortCandidate) {
             return
@@ -815,6 +1234,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastContentScanTimestamp < 220L) {
+            scheduleTrailingTreeScan(packageName)
             return
         }
         if (isShortCandidate) {
@@ -822,12 +1242,37 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
 
         val treeInfo = if (isShortCandidate) inspectActiveAppTree(packageName, event) else null
-        if (treeInfo != null && isBrowserApp(packageName)) {
-            checkBrowserGuardsWithTree(
+        if (treeInfo != null && (isBrowserApp(packageName) || !treeInfo.urlBarText.isNullOrBlank())) {
+            val browserBlocked = checkBrowserGuardsWithTree(
                 packageName = packageName,
                 treeInfo = treeInfo,
-                enforceFocusDomainBlock = sessionManager.isAlwaysBlockDomainsEnabled()
+                enforceFocusDomainBlock = !isRelaxedMode && sessionManager.isAlwaysBlockDomainsEnabled(),
+                blockShortUrlsNow = !isRelaxedMode && sessionManager.isBlockShortsInFocus() && sessionManager.isBlockShortsAlways()
             )
+            if (browserBlocked) {
+                wasInShortsPlayer = false
+                lastShortSignature = ""
+                reelsOverlay?.hide()
+                return
+            }
+        }
+
+        // In Everyday ("No Mode"), still enforce Surgical Feed Blockers (YT Home, IG Explore, LinkedIn/X)
+        // and optionally Shorts/Reels if the user turned on Always-Block Shorts.
+        if (!isHoliday && !sessionManager.isTravelModeActive()) {
+            val blockedBySurgical = checkSurgicalShortsOrReels(
+                packageName = packageName,
+                treeInfo = treeInfo,
+                blockShortsNow = sessionManager.isBlockShortsAlways(),
+                blockFeedsNow = sessionManager.isAlwaysEnforceSurgicalFeedsEnabled()
+            )
+            if (blockedBySurgical) {
+                wasInShortsPlayer = false
+                lastShortSignature = ""
+                activeLongVideoPackage = null
+                reelsOverlay?.hide()
+                return
+            }
         }
 
         val isShortsActive = isShortCandidate && isShortsOrReelsSignals(
@@ -878,37 +1323,30 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
             if (isShortsActive) {
                 activeLongVideoPackage = null
-                val sig = treeInfo?.signature.orEmpty()
-                val didAdvance = when {
-                    eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && now - lastScrollTimestamp > 750L -> true
-                    wasInShortsPlayer && sig.isNotEmpty() && sig != lastShortSignature && now - lastScrollTimestamp > 1200L -> true
-                    else -> false
-                }
-                if (didAdvance) {
-                    lastScrollTimestamp = now
-                    lastShortSignature = sig
+                lastShortsSeenTimestamp = now
+                lastShortsPackage = packageName
+                nonShortsConfirmCount = 0
+                firstNonShortsConfirmTimestamp = 0L
+                if (tryRecordShortAdvance(eventType, now, treeInfo)) {
                     sessionManager.incrementHolidayReelsScrolled()
                     if (!sessionManager.isHolidaySnoozed() && sessionManager.isHolidayLimitReached()) {
                         triggerHolidayInterrupter(HolidayInterrupterActivity.MODE_HOLIDAY)
                     }
-                } else if (!wasInShortsPlayer || (now - lastScrollTimestamp <= 1200L && sig.isNotEmpty())) {
-                    lastShortSignature = sig
                 }
                 wasInShortsPlayer = true
                 updateFloatingReelsOverlay(true)
             } else if (isLongVideoActive) {
                 wasInShortsPlayer = false
                 lastShortSignature = ""
+                nonShortsConfirmCount = 0
+                firstNonShortsConfirmTimestamp = 0L
                 if (activeLongVideoPackage != packageName) {
                     activeLongVideoPackage = packageName
                     lastLongVideoMinuteTimestamp = now
                 }
                 updateFloatingLongVideoOverlay(true)
             } else {
-                wasInShortsPlayer = false
-                lastShortSignature = ""
-                activeLongVideoPackage = null
-                reelsOverlay?.hide()
+                handleNonMediaStateChange(packageName, eventType, now, isShortCandidate, treeInfo)
             }
 
             if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -951,15 +1389,11 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
         if (isShortsActive) {
             activeLongVideoPackage = null
-            val sig = treeInfo?.signature.orEmpty()
-            val didAdvance = when {
-                eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && now - lastScrollTimestamp > 750L -> true
-                wasInShortsPlayer && sig.isNotEmpty() && sig != lastShortSignature && now - lastScrollTimestamp > 1200L -> true
-                else -> false
-            }
-            if (didAdvance) {
-                lastScrollTimestamp = now
-                lastShortSignature = sig
+            lastShortsSeenTimestamp = now
+            lastShortsPackage = packageName
+            nonShortsConfirmCount = 0
+            firstNonShortsConfirmTimestamp = 0L
+            if (tryRecordShortAdvance(eventType, now, treeInfo)) {
                 if (sessionManager.isTravelModeActive()) {
                     sessionManager.incrementTravelReelsScrolled()
                     if (sessionManager.isTravelLifeReminderDue()) {
@@ -967,24 +1401,71 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     }
                 } else {
                     sessionManager.recordEverydayReelScrolled()
+                    if (sessionManager.isEverydayReelsCheckInDue()) {
+                        sessionManager.recordShieldDiagnostic(
+                            "DAILY_REELS_REMINDER",
+                            packageName,
+                            "Reels limit reached (${sessionManager.getTodayReelsWatched()} / ${sessionManager.getDailyReelsGoalCount()})"
+                        )
+                        triggerHolidayInterrupter(HolidayInterrupterActivity.MODE_DAILY_REELS)
+                    }
                 }
-            } else if (!wasInShortsPlayer || (now - lastScrollTimestamp <= 1200L && sig.isNotEmpty())) {
-                lastShortSignature = sig
             }
             wasInShortsPlayer = true
             updateFloatingReelsOverlay(true)
         } else if (isLongVideoActive) {
             wasInShortsPlayer = false
             lastShortSignature = ""
+            nonShortsConfirmCount = 0
+            firstNonShortsConfirmTimestamp = 0L
             if (activeLongVideoPackage != packageName) {
                 activeLongVideoPackage = packageName
                 lastLongVideoMinuteTimestamp = now
             }
             updateFloatingLongVideoOverlay(true)
         } else {
+            handleNonMediaStateChange(packageName, eventType, now, isShortCandidate, treeInfo)
+        }
+    }
+
+    /**
+     * Keeps the floating Reels pill steadily visible while watching a Reel/Short without
+     * dying on playback timeouts or sparse UI updates; only hides when exiting the app or
+     * confirming non-Shorts navigation across consecutive rich tree scans.
+     */
+    private fun handleNonMediaStateChange(
+        packageName: String,
+        eventType: Int,
+        now: Long,
+        isShortCandidate: Boolean,
+        treeInfo: ScreenTreeInfo?
+    ) {
+        activeLongVideoPackage = null
+        val sameShortsApp = packageName == lastShortsPackage && isShortCandidate
+        val isSwitchToOtherApp = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !sameShortsApp
+        val hasRichTree = treeInfo != null && (treeInfo.viewIds.size >= 3 || treeInfo.labels.size >= 3)
+        val explicitlySafeNonShortsTab = treeInfo != null && hasRichTree && (
+            treeInfo.viewIds.any { it.contains("direct_inbox") || it.contains("direct_thread") || it.contains("search_edit_text") } ||
+                treeInfo.selectedLabels.any { it == "subscriptions" || it == "you" || it == "library" || it.contains("search and explore") }
+            )
+
+        val (shouldHide, nextCount, nextAnchor) = evaluateNonShortsExit(
+            sameShortsApp = sameShortsApp,
+            wasInShortsPlayer = wasInShortsPlayer,
+            isShortCandidate = isShortCandidate,
+            isSwitchToOtherApp = isSwitchToOtherApp,
+            hasRichTree = hasRichTree,
+            explicitlySafeNonShortsTab = explicitlySafeNonShortsTab,
+            prevConfirmCount = nonShortsConfirmCount,
+            firstConfirmTs = firstNonShortsConfirmTimestamp,
+            nowMs = now
+        )
+        nonShortsConfirmCount = nextCount
+        firstNonShortsConfirmTimestamp = nextAnchor
+
+        if (shouldHide) {
             wasInShortsPlayer = false
             lastShortSignature = ""
-            activeLongVideoPackage = null
             reelsOverlay?.hide()
         }
     }
@@ -1014,25 +1495,171 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             isBrowserApp(lower)
     }
 
-    private fun inspectActiveAppTree(packageName: String, event: AccessibilityEvent): ScreenTreeInfo? {
-        val activeRoot = rootInActiveWindow
+    private fun scheduleTrailingTreeScan(packageName: String) {
+        trailingScanJob?.cancel()
+        trailingScanJob = serviceScope.launch {
+            delay(260L)
+            val rootPkg = try {
+                rootInActiveWindow?.let { root ->
+                    val pkg = root.packageName?.toString()
+                    @Suppress("DEPRECATION")
+                    root.recycle()
+                    pkg
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (rootPkg != null && rootPkg != packageName) return@launch
+            lastContentScanTimestamp = System.currentTimeMillis()
+            val treeInfo = inspectActiveAppTree(packageName, event = null) ?: return@launch
+            if (sessionManager.shouldBlockApps()) {
+                if (checkBrowserGuardsWithTree(packageName, treeInfo, enforceFocusDomainBlock = true)) {
+                    return@launch
+                }
+                checkSurgicalShortsOrReels(packageName, treeInfo)
+            } else {
+                val isRelaxedMode = sessionManager.isHolidayToday() || sessionManager.isTravelModeActive()
+                if (isBrowserApp(packageName) || !treeInfo.urlBarText.isNullOrBlank()) {
+                    if (checkBrowserGuardsWithTree(
+                            packageName = packageName,
+                            treeInfo = treeInfo,
+                            enforceFocusDomainBlock = !isRelaxedMode && sessionManager.isAlwaysBlockDomainsEnabled(),
+                            blockShortUrlsNow = !isRelaxedMode && sessionManager.isBlockShortsInFocus() && sessionManager.isBlockShortsAlways()
+                        )
+                    ) {
+                        wasInShortsPlayer = false
+                        lastShortSignature = ""
+                        reelsOverlay?.hide()
+                        return@launch
+                    }
+                }
+                if (!isRelaxedMode) {
+                    if (checkSurgicalShortsOrReels(
+                            packageName = packageName,
+                            treeInfo = treeInfo,
+                            blockShortsNow = sessionManager.isBlockShortsAlways(),
+                            blockFeedsNow = sessionManager.isAlwaysEnforceSurgicalFeedsEnabled()
+                        )
+                    ) {
+                        wasInShortsPlayer = false
+                        lastShortSignature = ""
+                        activeLongVideoPackage = null
+                        reelsOverlay?.hide()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Queries exact browser address bar and Incognito view IDs directly via Accessibility IPC
+     * so deep WebView DOMs never starve URL extraction during bounded tree walks.
+     */
+    private fun findBrowserUrlAndIncognitoDirect(
+        rootNode: AccessibilityNodeInfo,
+        packageName: String
+    ): Pair<String?, Boolean> {
+        val dynamicUrlIds = listOf(
+            "$packageName:id/url_bar",
+            "$packageName:id/location_bar_edit_text",
+            "$packageName:id/url_field",
+            "$packageName:id/omnibarTextInput",
+            "$packageName:id/url_bar_title",
+            "$packageName:id/mozac_browser_toolbar_url_view",
+            "$packageName:id/search_box_text"
+        )
+        var detectedUrl: String? = null
+        val urlIdsToCheck = (dynamicUrlIds + BROWSER_URL_BAR_VIEW_IDS).distinct()
+        for (viewId in urlIdsToCheck) {
+            val matches = try {
+                rootNode.findAccessibilityNodeInfosByViewId(viewId)
+            } catch (_: Exception) {
+                emptyList()
+            } ?: emptyList()
+            for (node in matches) {
+                if (detectedUrl == null && node.isVisibleToUser) {
+                    val candidate = node.text?.toString()?.trim()
+                    if (!candidate.isNullOrBlank()) {
+                        detectedUrl = candidate
+                    }
+                }
+                @Suppress("DEPRECATION")
+                node.recycle()
+            }
+            if (detectedUrl != null) break
+        }
+
+        val incognitoIds = listOf(
+            "$packageName:id/incognito_toggle_button",
+            "$packageName:id/incognito_tab",
+            "$packageName:id/incognito_ntp_icon",
+            "com.android.chrome:id/incognito_toggle_button",
+            "com.android.chrome:id/incognito_tab",
+            "com.android.chrome:id/incognito_ntp_icon"
+        ).distinct()
+        var hasIncognito = false
+        for (viewId in incognitoIds) {
+            val matches = try {
+                rootNode.findAccessibilityNodeInfosByViewId(viewId)
+            } catch (_: Exception) {
+                emptyList()
+            } ?: emptyList()
+            for (node in matches) {
+                if (node.isVisibleToUser) {
+                    hasIncognito = true
+                }
+                @Suppress("DEPRECATION")
+                node.recycle()
+            }
+            if (hasIncognito) break
+        }
+        return detectedUrl to hasIncognito
+    }
+
+    private fun inspectActiveAppTree(packageName: String, event: AccessibilityEvent?): ScreenTreeInfo? {
+        val activeRoot = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        }
         val rootNode: AccessibilityNodeInfo? = when {
             activeRoot != null && activeRoot.packageName?.toString() == packageName -> activeRoot
             else -> {
+                if (activeRoot != null) {
+                    @Suppress("DEPRECATION")
+                    activeRoot.recycle()
+                }
                 var windowRoot: AccessibilityNodeInfo? = null
                 try {
                     for (win in windows) {
                         if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                            val candidate = win.root
-                            if (candidate?.packageName?.toString() == packageName) {
+                            val candidate = win.root ?: continue
+                            if (windowRoot == null && candidate.packageName?.toString() == packageName) {
                                 windowRoot = candidate
-                                break
+                            } else {
+                                @Suppress("DEPRECATION")
+                                candidate.recycle()
                             }
                         }
                     }
                 } catch (_: Exception) {
                 }
-                windowRoot ?: event.source
+                if (windowRoot != null) {
+                    windowRoot
+                } else {
+                    var top = event?.source
+                    var steps = 0
+                    while (top != null && steps < 12) {
+                        val parent = top.parent ?: break
+                        if (top !== event?.source) {
+                            @Suppress("DEPRECATION")
+                            top.recycle()
+                        }
+                        top = parent
+                        steps++
+                    }
+                    top
+                }
             }
         }
         if (rootNode == null) return null
@@ -1041,9 +1668,15 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val labels = mutableSetOf<String>()
         val selectedLabels = mutableSetOf<String>()
         var signature = ""
-        var urlBar: String? = null
-        var hasIncognito = false
+        val (directUrlBar, directIncognito) = if (isBrowserApp(packageName)) {
+            findBrowserUrlAndIncognitoDirect(rootNode, packageName)
+        } else {
+            null to false
+        }
+        var urlBar: String? = directUrlBar
+        var hasIncognito = directIncognito
         var visitedCount = 0
+        val maxNodes = 360
 
         val ignoredSignatureLabels = setOf(
             "like", "dislike", "comment", "comments", "share", "remix", "subscribe",
@@ -1051,8 +1684,16 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             "more", "save", "home", "subscriptions", "library", "you", "back"
         )
 
-        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 16 || visitedCount > 240) return
+        // Breadth-first scan over visible nodes prevents offscreen ViewPager tabs & deep comment trees from skewing signals
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(rootNode)
+        while (queue.isNotEmpty() && visitedCount < maxNodes) {
+            val node = queue.removeFirst()
+            if (node != rootNode && !node.isVisibleToUser) {
+                @Suppress("DEPRECATION")
+                node.recycle()
+                continue
+            }
             visitedCount++
 
             val vid = node.viewIdResourceName?.lowercase().orEmpty()
@@ -1100,11 +1741,29 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                visit(child, depth + 1)
+                if (child.isVisibleToUser) {
+                    queue.add(child)
+                } else {
+                    @Suppress("DEPRECATION")
+                    child.recycle()
+                }
+            }
+            if (node != rootNode) {
+                @Suppress("DEPRECATION")
+                node.recycle()
             }
         }
-
-        visit(rootNode, 0)
+        while (queue.isNotEmpty()) {
+            val leftover = queue.removeFirst()
+            if (leftover != rootNode) {
+                @Suppress("DEPRECATION")
+                leftover.recycle()
+            }
+        }
+        if (rootNode !== event?.source) {
+            @Suppress("DEPRECATION")
+            rootNode.recycle()
+        }
         return ScreenTreeInfo(
             viewIds = viewIds,
             labels = labels,
@@ -1115,83 +1774,441 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun checkSurgicalShortsOrReels(packageName: String, treeInfo: ScreenTreeInfo?) {
+    /**
+     * Detects when the user enters a fresh Short/Reel or scrolls to the next one, avoiding
+     * duplicate increments during UI re-layout events on the same clip.
+     */
+    private fun tryRecordShortAdvance(
+        eventType: Int,
+        now: Long,
+        treeInfo: ScreenTreeInfo?
+    ): Boolean {
+        val sig = treeInfo?.signature.orEmpty()
+        val didAdvance = when {
+            eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && now - lastScrollTimestamp > 750L -> true
+            !wasInShortsPlayer && sig.isNotEmpty() && sig != lastCountedShortSignature && now - lastScrollTimestamp > 1200L -> true
+            wasInShortsPlayer && sig.isNotEmpty() && sig != lastShortSignature && sig != lastCountedShortSignature && now - lastScrollTimestamp > 1200L -> true
+            else -> false
+        }
+        if (didAdvance) {
+            lastScrollTimestamp = now
+            lastShortSignature = sig
+            if (sig.isNotEmpty()) lastCountedShortSignature = sig
+        } else if (!wasInShortsPlayer || (now - lastScrollTimestamp <= 1200L && sig.isNotEmpty())) {
+            lastShortSignature = sig
+        }
+        return didAdvance
+    }
+
+    private fun checkSurgicalShortsOrReels(
+        packageName: String,
+        treeInfo: ScreenTreeInfo?,
+        blockShortsNow: Boolean = true,
+        blockFeedsNow: Boolean = true
+    ): Boolean {
         val ids = treeInfo?.viewIds ?: emptySet()
         val labs = treeInfo?.labels ?: emptySet()
         val sel = treeInfo?.selectedLabels ?: emptySet()
         val url = treeInfo?.urlBarText
 
-        if (sessionManager.isBlockShortsInFocus() &&
+        if (blockShortsNow &&
+            sessionManager.isBlockShortsInFocus() &&
             isShortsOrReelsSignals(packageName = packageName, viewIds = ids, labels = labs, url = url)
         ) {
             sessionManager.recordShieldDiagnostic("SHORTS_REELS_BLOCK", packageName, "Surgical exit from short-form player")
             performGlobalAction(GLOBAL_ACTION_BACK)
-            showToastThrottled("⚡ Short-form Reels / Shorts blocked during Focus.")
-            return
+            showToastThrottled("⚡ Short-form Reels / Shorts blocked.")
+            return true
         }
 
-        if (sessionManager.isBlockYtHomeFeed() &&
+        if (blockFeedsNow &&
+            sessionManager.isBlockYtHomeFeed() &&
             isYouTubeHomeFeedSignals(packageName = packageName, viewIds = ids, labels = labs, selectedLabels = sel)
         ) {
             sessionManager.recordShieldDiagnostic("YT_HOME_BLOCK", packageName, "Blocked YouTube Home recommendations")
             performGlobalAction(GLOBAL_ACTION_BACK)
             showToastThrottled("🎯 YouTube Home feed blocked. Use Search or Subscriptions for study.")
-            return
+            return true
         }
 
-        if (sessionManager.isBlockIgExplore() &&
+        if (blockFeedsNow &&
+            sessionManager.isBlockIgExplore() &&
             isInstagramExploreSignals(packageName = packageName, viewIds = ids, labels = labs, selectedLabels = sel)
         ) {
             sessionManager.recordShieldDiagnostic("IG_EXPLORE_BLOCK", packageName, "Blocked Instagram Explore tab")
             performGlobalAction(GLOBAL_ACTION_BACK)
             showToastThrottled("🎯 Instagram Explore blocked. DMs and Profile only.")
-            return
+            return true
         }
 
-        if (sessionManager.isBlockSocialAlgoFeeds() &&
+        if (blockFeedsNow &&
+            sessionManager.isBlockSocialAlgoFeeds() &&
             isSocialAlgorithmicFeedSignals(packageName = packageName, viewIds = ids, labels = labs, selectedLabels = sel)
         ) {
             sessionManager.recordShieldDiagnostic("ALGO_FEED_BLOCK", packageName, "Cleaned X/LinkedIn feed")
             performGlobalAction(GLOBAL_ACTION_BACK)
             showToastThrottled("🎯 Algorithmic feed cleaned. Search or message intentionally.")
+            return true
         }
+        return false
+    }
+
+    private fun enforceBrowserGuardBlock(
+        packageName: String,
+        reasonKey: String,
+        diagDetail: String,
+        blockedLabel: String,
+        toastMessage: String
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        if (now < browserBlockInFlightUntil) {
+            return true
+        }
+        val dedupKey = "$packageName|$reasonKey"
+        if (dedupKey == lastBrowserBlockKey && now - lastBrowserBlockTimestamp < 1800L) {
+            return true
+        }
+        lastBrowserBlockKey = dedupKey
+        lastBrowserBlockTimestamp = now
+        browserBlockInFlightUntil = now + 2200L
+        trailingScanJob?.cancel()
+
+        lastBrowserUrlByPkg.remove(packageName)
+        sessionManager.recordShieldDiagnostic("BROWSER_GUARD", packageName, diagDetail)
+        showToastThrottled(toastMessage)
+
+        browserCloseTabJob?.cancel()
+        browserCloseTabJob = serviceScope.launch {
+            try {
+                closeOrNeutralizeBlockedBrowserTab(packageName)
+            } finally {
+                browserBlockInFlightUntil = System.currentTimeMillis() + 600L
+                if (sessionManager.shouldBlockApps()) {
+                    blockApp(packageName, isSettingsAttempt = false)
+                } else {
+                    triggerBlockedSiteInterrupter(blockedLabel, packageName)
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Closes only the active blocked tab (Custom Tab X button or Chrome/Brave tab-switcher long-press -> Close tab)
+     * or falls back to resetting the tab to Homepage / New Tab so remaining unblocked browser tabs stay usable.
+     */
+    private suspend fun closeOrNeutralizeBlockedBrowserTab(packageName: String) {
+        // 1. In-app Custom Tabs expose a top close button instead of a multi-tab switcher
+        val customTabCloseIds = listOf(
+            "$packageName:id/close_button",
+            "com.android.chrome:id/close_button"
+        ).distinct()
+        if (performClickByViewIds(packageName, customTabCloseIds)) {
+            delay(90L)
+            return
+        }
+
+        // 2. Standard browsers: long-press tab switcher -> tap singular "Close tab"
+        val tabSwitcherIds = listOf(
+            "$packageName:id/tab_switcher_button",
+            "$packageName:id/tabs_button",
+            "com.android.chrome:id/tab_switcher_button",
+            "com.brave.browser:id/tab_switcher_button",
+            "com.sec.android.app.sbrowser:id/tabs_button"
+        ).distinct()
+        if (performActionByViewIds(packageName, tabSwitcherIds, AccessibilityNodeInfo.ACTION_LONG_CLICK, requireLongClickable = true)) {
+            delay(170L)
+            if (clickSingleTabCloseMenuItemAcrossWindows(packageName)) {
+                delay(110L)
+                return
+            }
+            // Dismiss popup menu cleanly if localized / unsupported before attempting toolbar reset
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            delay(90L)
+        }
+
+        // 3. Language-independent fallback: reset current tab onto Homepage or open clean New Tab
+        val homeButtonIds = listOf(
+            "$packageName:id/home_button",
+            "com.android.chrome:id/home_button",
+            "com.brave.browser:id/home_button",
+            "com.sec.android.app.sbrowser:id/home_button"
+        ).distinct()
+        if (performClickByViewIds(packageName, homeButtonIds)) {
+            delay(90L)
+            return
+        }
+
+        val newTabIds = listOf(
+            "$packageName:id/new_tab_button",
+            "$packageName:id/new_tab_view",
+            "$packageName:id/optional_toolbar_button",
+            "com.android.chrome:id/optional_toolbar_button"
+        ).distinct()
+        if (performClickByViewIds(packageName, newTabIds, requiredDescContains = "new tab", allowOptionalButtonId = true)) {
+            delay(90L)
+            return
+        }
+
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        delay(80L)
+    }
+
+    private fun collectPackageWindowRoots(packageName: String): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            for (win in windows) {
+                val root = win.root ?: continue
+                if (root.packageName?.toString() == packageName) {
+                    roots.add(root)
+                } else {
+                    @Suppress("DEPRECATION")
+                    root.recycle()
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (roots.isEmpty()) {
+            try {
+                val active = rootInActiveWindow
+                if (active != null) {
+                    if (active.packageName?.toString() == packageName) {
+                        roots.add(active)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        active.recycle()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return roots
+    }
+
+    private fun performClickByViewIds(
+        packageName: String,
+        viewIds: List<String>,
+        requiredDescContains: String? = null,
+        allowOptionalButtonId: Boolean = false
+    ): Boolean {
+        return performActionByViewIds(
+            packageName = packageName,
+            viewIds = viewIds,
+            action = AccessibilityNodeInfo.ACTION_CLICK,
+            requireLongClickable = false,
+            requiredDescContains = requiredDescContains,
+            allowOptionalButtonId = allowOptionalButtonId
+        )
+    }
+
+    private fun performActionByViewIds(
+        packageName: String,
+        viewIds: List<String>,
+        action: Int,
+        requireLongClickable: Boolean = false,
+        requiredDescContains: String? = null,
+        allowOptionalButtonId: Boolean = false
+    ): Boolean {
+        val roots = collectPackageWindowRoots(packageName)
+        var performed = false
+        try {
+            for (root in roots) {
+                if (performed) break
+                for (viewId in viewIds) {
+                    val nodes = try {
+                        root.findAccessibilityNodeInfosByViewId(viewId)
+                    } catch (_: Exception) {
+                        emptyList()
+                    } ?: emptyList()
+                    for (node in nodes) {
+                        val isOptionalId = viewId.endsWith("optional_toolbar_button")
+                        val descOk = requiredDescContains == null || (!isOptionalId && allowOptionalButtonId) ||
+                            node.contentDescription?.toString()?.contains(requiredDescContains, ignoreCase = true) == true
+                        val capabilityOk = if (requireLongClickable) node.isLongClickable else node.isClickable
+                        if (!performed && node.isVisibleToUser && node.isEnabled && capabilityOk && descOk) {
+                            performed = node.performAction(action)
+                        }
+                        @Suppress("DEPRECATION")
+                        node.recycle()
+                    }
+                    if (performed) break
+                }
+            }
+        } finally {
+            for (root in roots) {
+                @Suppress("DEPRECATION")
+                root.recycle()
+            }
+        }
+        return performed
+    }
+
+    private fun clickSingleTabCloseMenuItemAcrossWindows(packageName: String): Boolean {
+        val roots = collectPackageWindowRoots(packageName)
+        var clicked = false
+        try {
+            for (root in roots) {
+                if (clicked) break
+                val queue = ArrayDeque<AccessibilityNodeInfo>()
+                queue.add(root)
+                var visited = 0
+                while (queue.isNotEmpty() && visited < 120) {
+                    val node = queue.removeFirst()
+                    visited++
+                    if (!clicked && node.isVisibleToUser && isSingleTabCloseMenuLabel(
+                            node.text?.toString(),
+                            node.contentDescription?.toString()
+                        )
+                    ) {
+                        clicked = clickSelfOrClickableAncestor(node)
+                    }
+                    if (!clicked) {
+                        for (i in 0 until node.childCount) {
+                            val child = node.getChild(i) ?: continue
+                            queue.add(child)
+                        }
+                    }
+                    if (node !== root) {
+                        @Suppress("DEPRECATION")
+                        node.recycle()
+                    }
+                }
+                while (queue.isNotEmpty()) {
+                    val leftover = queue.removeFirst()
+                    if (leftover !== root) {
+                        @Suppress("DEPRECATION")
+                        leftover.recycle()
+                    }
+                }
+            }
+        } finally {
+            for (root in roots) {
+                @Suppress("DEPRECATION")
+                root.recycle()
+            }
+        }
+        return clicked
+    }
+
+    private fun clickSelfOrClickableAncestor(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable && node.isEnabled) {
+            return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        var current: AccessibilityNodeInfo? = node.parent
+        var hops = 0
+        while (current != null && hops < 3) {
+            val next = current.parent
+            val didClick = if (current.isClickable && current.isEnabled) {
+                current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else {
+                false
+            }
+            @Suppress("DEPRECATION")
+            current.recycle()
+            if (didClick) {
+                if (next != null) {
+                    @Suppress("DEPRECATION")
+                    next.recycle()
+                }
+                return true
+            }
+            current = next
+            hops++
+        }
+        if (current != null) {
+            @Suppress("DEPRECATION")
+            current.recycle()
+        }
+        return false
+    }
+
+    private fun triggerBlockedSiteInterrupter(blockedSiteLabel: String, browserPackage: String) {
+        val intent = Intent(this, HolidayInterrupterActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(HolidayInterrupterActivity.EXTRA_CHECKIN_MODE, HolidayInterrupterActivity.MODE_BLOCKED_SITE)
+            putExtra(HolidayInterrupterActivity.EXTRA_BLOCKED_SITE_LABEL, blockedSiteLabel)
+            putExtra(HolidayInterrupterActivity.EXTRA_BLOCKED_BROWSER_PKG, browserPackage)
+        }
+        startActivity(intent)
     }
 
     private fun checkBrowserGuardsWithTree(
         packageName: String,
         treeInfo: ScreenTreeInfo?,
-        enforceFocusDomainBlock: Boolean = false
-    ) {
-        if (treeInfo == null || !isBrowserApp(packageName)) return
+        enforceFocusDomainBlock: Boolean = false,
+        blockShortUrlsNow: Boolean = sessionManager.shouldBlockApps() && sessionManager.isBlockShortsInFocus()
+    ): Boolean {
+        if (treeInfo == null) return false
+        val isBrowserOrTab = isBrowserApp(packageName) || !treeInfo.urlBarText.isNullOrBlank()
+        if (!isBrowserOrTab) return false
+
         if (sessionManager.isBlockIncognitoEnabled() && treeInfo.hasIncognitoSignal) {
-            sessionManager.recordShieldDiagnostic("BROWSER_GUARD", packageName, "Closed Incognito/Private tab")
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            showToastThrottled("🔒 Incognito / Private browsing is blocked by GetBackToWork.")
-            return
+            return enforceBrowserGuardBlock(
+                packageName = packageName,
+                reasonKey = "incognito",
+                diagDetail = "Closed Incognito/Private tab",
+                blockedLabel = "Incognito / Private Tab",
+                toastMessage = "🔒 Incognito / Private browsing is blocked by GetBackToWork."
+            )
         }
-        val urlText = treeInfo.urlBarText?.lowercase() ?: return
+
+        val rawUrl = treeInfo.urlBarText?.trim().orEmpty()
+        val isNewTabHint = rawUrl.contains("search or type", ignoreCase = true) ||
+            rawUrl.contains("type a web address", ignoreCase = true) ||
+            rawUrl.contains("search google or type", ignoreCase = true)
+        if (isNewTabHint) {
+            lastBrowserUrlByPkg.remove(packageName)
+        } else if (rawUrl.isNotEmpty() && !rawUrl.contains(" ")) {
+            // Remember active page domain when Chrome hides the top omnibox during scroll
+            lastBrowserUrlByPkg[packageName] = rawUrl
+        }
+
+        val effectiveUrl = when {
+            rawUrl.isNotEmpty() && !isNewTabHint -> rawUrl.lowercase()
+            else -> lastBrowserUrlByPkg[packageName]?.lowercase().orEmpty()
+        }
+
         if (sessionManager.isAdultFilterEnabled()) {
-            for (domain in ADULT_DOMAINS) {
-                if (urlText.contains(domain)) {
-                    sessionManager.recordShieldDiagnostic("BROWSER_GUARD", packageName, "Adult site filter: $domain")
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                    showToastThrottled("🛡️ Explicit website blocked by Adult Content Shield.")
-                    return
-                }
+            val adultFromUrl = findAdultDomainMatch(effectiveUrl)
+            val adultFromLabel = if (adultFromUrl == null) {
+                treeInfo.labels.firstNotNullOfOrNull { findAdultDomainMatch(it) }
+            } else null
+            val matchedAdult = adultFromUrl ?: adultFromLabel
+            if (matchedAdult != null) {
+                return enforceBrowserGuardBlock(
+                    packageName = packageName,
+                    reasonKey = "adult:$matchedAdult",
+                    diagDetail = "Adult site filter: $matchedAdult",
+                    blockedLabel = "Explicit content ($matchedAdult)",
+                    toastMessage = "🛡️ Explicit website blocked by Adult Content Shield."
+                )
             }
         }
-        if (enforceFocusDomainBlock) {
+
+        if ((enforceFocusDomainBlock || blockShortUrlsNow) && effectiveUrl.isNotEmpty()) {
+            val blockedDomains = if (enforceFocusDomainBlock) {
+                sessionManager.getEffectiveBlockedDomains(includeBlockedAppWebsites = sessionManager.shouldBlockApps())
+            } else {
+                emptySet()
+            }
             val matched = matchesBlockedDomain(
-                url = urlText,
-                blockedDomains = sessionManager.getBlockedDomains(),
-                blockShortUrls = sessionManager.shouldBlockApps() && sessionManager.isBlockShortsInFocus()
+                url = effectiveUrl,
+                blockedDomains = blockedDomains,
+                blockShortUrls = blockShortUrlsNow
             )
             if (matched != null) {
-                sessionManager.recordShieldDiagnostic("BROWSER_GUARD", packageName, "Blocked domain: $matched")
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                showToastThrottled("🌐 Blocked site ($matched) during Focus Shield.")
+                return enforceBrowserGuardBlock(
+                    packageName = packageName,
+                    reasonKey = "domain:$matched",
+                    diagDetail = "Blocked domain: $matched",
+                    blockedLabel = matched,
+                    toastMessage = "🌐 Blocked site ($matched)."
+                )
             }
         }
+        return false
     }
 
     private fun updateFloatingReelsOverlay(isWatchingReels: Boolean) {
@@ -1219,7 +2236,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             else -> {
                 reelsOverlay?.show(
                     count = sessionManager.getTodayReelsWatched(),
-                    limit = 0,
+                    limit = sessionManager.getDailyReelsGoalCount(),
                     modeLabel = "DAILY"
                 )
             }
@@ -1299,15 +2316,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun isBrowserApp(pkg: String): Boolean {
-        val lower = pkg.lowercase()
-        return lower.contains("chrome") ||
-               lower.contains("sbrowser") ||
-               lower.contains("firefox") ||
-               lower.contains("brave") ||
-               lower.contains("opera") ||
-               lower.contains("browser")
-    }
+    private fun isBrowserApp(pkg: String): Boolean = sessionManager.isBrowserPackageName(pkg)
 
     private fun findNodeByIdOrText(
         node: AccessibilityNodeInfo?,
@@ -1365,9 +2374,24 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun triggerAppCapInterrupter(packageName: String, reason: String) {
+    private fun flushTrackedForegroundAppMinutes(nextPackage: String?, now: Long) {
+        val prevPkg = trackedForegroundPkg
+        if (prevPkg != null && trackedForegroundSinceMs > 0L && now > trackedForegroundSinceMs) {
+            val elapsedMs = (now - trackedForegroundSinceMs).coerceAtMost(5 * 60_000L)
+            val totalMs = (appRemainderMsByPkg[prevPkg] ?: 0L) + elapsedMs
+            val minsEarned = (totalMs / 60_000L).toInt()
+            appRemainderMsByPkg[prevPkg] = totalMs % 60_000L
+            if (minsEarned > 0 && !sessionManager.shouldBlockApps()) {
+                sessionManager.addAppMinutesUsed(prevPkg, minsEarned)
+            }
+        }
+        trackedForegroundPkg = nextPackage
+        trackedForegroundSinceMs = if (nextPackage != null) now else 0L
+    }
+
+    private fun launchPackageInterrupter(packageName: String, mode: String, reason: String) {
         val now = System.currentTimeMillis()
-        if (packageName == lastCapInterruptPkg && now - lastCapInterruptTimestamp < 3000L) return
+        if (packageName == lastCapInterruptPkg && now - lastCapInterruptTimestamp < 2200L) return
         lastCapInterruptPkg = packageName
         lastCapInterruptTimestamp = now
 
@@ -1383,7 +2407,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(HolidayInterrupterActivity.EXTRA_CHECKIN_MODE, HolidayInterrupterActivity.MODE_APP_CAP)
+            putExtra(HolidayInterrupterActivity.EXTRA_CHECKIN_MODE, mode)
             putExtra(HolidayInterrupterActivity.EXTRA_CAP_APP_NAME, appName)
             putExtra(HolidayInterrupterActivity.EXTRA_CAP_REASON, reason)
         }
@@ -1446,23 +2470,38 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             isLauncherCheck = { pkg -> isLauncher(pkg) },
             isAllowedCheck = { pkg ->
                 !isAlwaysBlockedInstallerOrSecurity(pkg) &&
-                    !isSystemSettingsPackage(pkg) &&
-                    sessionManager.isAppAllowed(pkg)
+                    (isSystemSettingsPackage(pkg) || sessionManager.isAppAllowed(pkg))
             }
-        ) ?: return false
-
-        val isSettingsOrInstaller = isAlwaysBlockedInstallerOrSecurity(violationPkg) || isSystemSettingsPackage(violationPkg)
-        if (isSettingsOrInstaller && !(sessionManager.isStrictMode() || sessionManager.isUltraFocusActive())) {
-            return false
+        )
+        if (violationPkg != null) {
+            val isInstaller = isAlwaysBlockedInstallerOrSecurity(violationPkg)
+            if (!isInstaller ||
+                sessionManager.isStrictMode() ||
+                sessionManager.isUltraFocusActive() ||
+                sessionManager.isAntiUninstallGuardEnabled()
+            ) {
+                val diagDetail = if (visiblePkgs.size > 1) {
+                    "Blocked Split-Screen / PiP window"
+                } else {
+                    "Blocked window during Focus"
+                }
+                sessionManager.recordShieldDiagnostic("PIP_MULTIWINDOW_BLOCK", violationPkg, diagDetail)
+                blockApp(violationPkg, isSettingsAttempt = isInstaller)
+                return true
+            }
         }
-        val diagDetail = if (visiblePkgs.size > 1) {
-            "Blocked Split-Screen / PiP window"
-        } else {
-            "Blocked window during Focus"
+        // Inspect visible Settings windows strictly for tamper/uninstall menus so Wi-Fi/Bluetooth/Developer Options work seamlessly
+        if (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive() || sessionManager.isAntiUninstallGuardEnabled()) {
+            for (pkg in visiblePkgs) {
+                if (isSystemSettingsPackage(pkg)) {
+                    val activeCls = lastSettingsClassByPkg[pkg].orEmpty()
+                    if (checkSettingsWindowForTamper(pkg, activeCls, "")) {
+                        return true
+                    }
+                }
+            }
         }
-        sessionManager.recordShieldDiagnostic("PIP_MULTIWINDOW_BLOCK", violationPkg, diagDetail)
-        blockApp(violationPkg, isSettingsAttempt = isSettingsOrInstaller)
-        return true
+        return false
     }
 
     private fun triggerHolidayInterrupter(mode: String = HolidayInterrupterActivity.MODE_HOLIDAY) {
@@ -1482,26 +2521,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         startActivity(intent)
     }
 
-    private fun isLeisureApp(pkg: String): Boolean {
-        val lower = pkg.lowercase()
-        return lower == "com.zhiliaoapp.musically" ||
-               lower == "com.ss.android.ugc.trill" ||
-               lower.contains("instagram") ||
-               lower.contains("youtube") ||
-               lower.contains("netflix") ||
-               lower.contains("hotstar") ||
-               lower.contains("primevideo") ||
-               lower.contains("amazon.avod") ||
-               lower.contains("reddit") ||
-               lower.contains("twitter") ||
-               lower.contains("x.android") ||
-               lower.contains("tiktok") ||
-               lower.contains("facebook") ||
-               lower.contains("snapchat") ||
-               lower.contains("twitch") ||
-               lower.contains("threads") ||
-               lower.contains("pinterest")
-    }
+    private fun isLeisureApp(pkg: String): Boolean = sessionManager.isPreDecidedDistractionPackage(pkg)
 
     private fun blockApp(blockedPackage: String, isSettingsAttempt: Boolean) {
         val now = System.currentTimeMillis()
@@ -1521,30 +2541,280 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         startActivity(intent)
     }
 
+    private fun resolveSettingsOrAppRoot(packageName: String, event: AccessibilityEvent? = null): AccessibilityNodeInfo? {
+        val active = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        }
+        if (active != null) {
+            if (active.packageName?.toString() == packageName) {
+                return active
+            }
+            @Suppress("DEPRECATION")
+            active.recycle()
+        }
+        val windowRoots = collectPackageWindowRoots(packageName)
+        if (windowRoots.isNotEmpty()) {
+            for (i in 1 until windowRoots.size) {
+                @Suppress("DEPRECATION")
+                windowRoots[i].recycle()
+            }
+            return windowRoots[0]
+        }
+        var top = event?.source
+        var steps = 0
+        while (top != null && steps < 12) {
+            val parent = top.parent ?: break
+            if (top !== event?.source) {
+                @Suppress("DEPRECATION")
+                top.recycle()
+            }
+            top = parent
+            steps++
+        }
+        return if (top != null && top.packageName?.toString() == packageName) top else {
+            if (top != null && top !== event?.source) {
+                @Suppress("DEPRECATION")
+                top.recycle()
+            }
+            null
+        }
+    }
+
+    private fun isDeviceAdminCurrentlyActive(): Boolean {
+        return try {
+            val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+            dpm?.isAdminActive(AdminReceiver.getComponentName(this)) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun collectWindowHeaderAndBody(
+        packageName: String,
+        event: AccessibilityEvent?,
+        includeAllPackageWindows: Boolean,
+        maxNodes: Int = 700
+    ): Pair<String, String>? {
+        val roots = if (includeAllPackageWindows) {
+            collectPackageWindowRoots(packageName).toMutableList().also { list ->
+                if (list.isEmpty()) {
+                    resolveSettingsOrAppRoot(packageName, event)?.let { list.add(it) }
+                } else {
+                    // Ensure active root is also checked if not already first
+                    val active = try {
+                        rootInActiveWindow
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (active != null) {
+                        if (active.packageName?.toString() == packageName && list.none { it == active }) {
+                            list.add(0, active)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            active.recycle()
+                        }
+                    }
+                }
+            }
+        } else {
+            resolveSettingsOrAppRoot(packageName, event)?.let { mutableListOf(it) } ?: mutableListOf()
+        }
+
+        if (roots.isEmpty()) return null
+
+        val combinedHeader = StringBuilder()
+        val combinedBody = StringBuilder()
+        try {
+            for (root in roots) {
+                val (h, b) = collectSettingsHeaderAndBody(root, maxNodes = maxNodes)
+                if (h.isNotBlank()) combinedHeader.append(h).append(' ')
+                if (b.isNotBlank()) combinedBody.append(b).append(' ')
+            }
+        } finally {
+            for (root in roots) {
+                if (root !== event?.source) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        root.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        return combinedHeader.toString() to combinedBody.toString()
+    }
+
+    private fun evaluateUninstallProtectionOutsideFocus(
+        packageName: String,
+        event: AccessibilityEvent,
+        effectiveClassName: String,
+        isSettingsPkg: Boolean,
+        isInstallerPkg: Boolean,
+        isLauncherPkg: Boolean,
+        isVendingPkg: Boolean
+    ): Boolean {
+        val eventTitle = event.text.joinToString(" ") { it?.toString().orEmpty() }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            Log.i(TAG, "GUARD_WINDOW: pkg=$packageName cls=$effectiveClassName title=${eventTitle.take(60)}")
+        }
+        if (checkUninstallProtectionWindow(
+                packageName = packageName,
+                className = effectiveClassName,
+                eventTitle = eventTitle,
+                isSettingsPkg = isSettingsPkg,
+                isInstallerPkg = isInstallerPkg,
+                isLauncherPkg = isLauncherPkg,
+                isVendingPkg = isVendingPkg,
+                event = event
+            )
+        ) {
+            return true
+        }
+        if ((isSettingsPkg || isInstallerPkg || isVendingPkg) &&
+            (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || settingsCheckJob?.isActive != true)
+        ) {
+            settingsCheckJob?.cancel()
+            settingsCheckJob = serviceScope.launch {
+                // Samsung One UI InstalledAppDetails loads ApplicationsState & AppButtonsPrefCtl asynchronously up to ~1.8s.
+                for (waitMs in longArrayOf(150L, 250L, 450L, 700L, 750L)) {
+                    delay(waitMs)
+                    if (!sessionManager.shouldBlockApps() && sessionManager.isAntiUninstallGuardEnabled()) {
+                        val activeCls = lastSettingsClassByPkg[packageName].orEmpty().ifEmpty { effectiveClassName }
+                        if (checkUninstallProtectionWindow(
+                                packageName = packageName,
+                                className = activeCls,
+                                eventTitle = eventTitle,
+                                isSettingsPkg = isSettingsPkg,
+                                isInstallerPkg = isInstallerPkg,
+                                isLauncherPkg = isLauncherPkg,
+                                isVendingPkg = isVendingPkg,
+                                event = null
+                            )
+                        ) {
+                            return@launch
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun checkUninstallProtectionWindow(
+        packageName: String,
+        className: String,
+        eventTitle: String,
+        isSettingsPkg: Boolean,
+        isInstallerPkg: Boolean,
+        isLauncherPkg: Boolean,
+        isVendingPkg: Boolean = false,
+        event: AccessibilityEvent?
+    ): Boolean {
+        if (isSettingsPkg && className.contains("SettingsHomepageActivity", ignoreCase = true)) {
+            return false
+        }
+        val (headerSnippet, bodySnippet) = collectWindowHeaderAndBody(
+            packageName = packageName,
+            event = event,
+            includeAllPackageWindows = !isLauncherPkg,
+            maxNodes = 700
+        ) ?: return false
+        val combinedText = "$eventTitle $headerSnippet $bodySnippet"
+        val now = System.currentTimeMillis()
+        val matched = isSelfUninstallOrAppInfoScreen(
+            className = className,
+            headerAndBodyText = combinedText,
+            isSettingsPkg = isSettingsPkg,
+            isInstallerPkg = isInstallerPkg,
+            isLauncherPkg = isLauncherPkg,
+            recentSelfAppInfoMsAgo = now - lastSelfUninstallTouchTimestamp,
+            isDeviceAdminActive = isDeviceAdminCurrentlyActive(),
+            packageName = packageName,
+            isVendingPkg = isVendingPkg
+        )
+        if (!matched) return false
+
+        lastSelfUninstallTouchTimestamp = now
+        val detail = when {
+            isInstallerPkg -> "Blocked uninstall prompt"
+            isVendingPkg -> "Blocked Play Store uninstall prompt"
+            isLauncherPkg -> "Blocked launcher uninstall prompt"
+            else -> "Blocked GetBackToWork App Info / Settings ($className)"
+        }
+        triggerUninstallBlockedError(packageName, detail)
+        return true
+    }
+
+    private fun triggerUninstallBlockedError(packageName: String, diagDetail: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastUninstallBlockTimestamp < 900L) return
+        lastUninstallBlockTimestamp = now
+
+        Log.w(TAG, "UNINSTALL_BLOCKED: pkg=$packageName detail=$diagDetail")
+        sessionManager.recordShieldDiagnostic("UNINSTALL_BLOCKED", packageName, diagDetail)
+        showToastThrottled("Error: GetBackToWork cannot be uninstalled.")
+        if (sessionManager.shouldBlockApps()) {
+            blockApp(packageName, isSettingsAttempt = true)
+        } else {
+            val intent = Intent(this, HolidayInterrupterActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                putExtra(HolidayInterrupterActivity.EXTRA_CHECKIN_MODE, HolidayInterrupterActivity.MODE_UNINSTALL_BLOCKED)
+            }
+            startActivity(intent)
+        }
+    }
+
     /**
      * Evaluates Settings screens selectively: permits Wi-Fi, Bluetooth, USB Preferences,
      * Developer Options (USB Debugging), Sound, Display, etc., while blocking tamper menus
      * (Accessibility, Device Admin, GetBackToWork App Info, Force Stop/Uninstall, Clock changes).
      */
     private fun evaluateSettingsTamper(packageName: String, event: AccessibilityEvent) {
-        val className = event.className?.toString().orEmpty()
+        val rawClassName = event.className?.toString().orEmpty()
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && rawClassName.isNotEmpty()) {
+            lastSettingsClassByPkg[packageName] = rawClassName
+        }
+        val effectiveClassName = if (
+            event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            (rawClassName.isEmpty() ||
+                rawClassName.startsWith("android.widget.") ||
+                rawClassName.startsWith("androidx."))
+        ) {
+            lastSettingsClassByPkg[packageName].orEmpty().ifEmpty { rawClassName }
+        } else {
+            rawClassName
+        }
         val eventTitle = event.text.joinToString(" ") { it?.toString().orEmpty() }
 
-        if (checkSettingsWindowForTamper(packageName, className, eventTitle)) {
+        if (checkSettingsWindowForTamper(packageName, effectiveClassName, eventTitle)) {
             return
         }
 
-        // Re-check shortly after transition once SubSettings RecyclerView/ActionBar populates
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        // Re-check across async SubSettings / InstalledAppDetails loading (~1.8s on Samsung One UI)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || settingsCheckJob?.isActive != true) {
             settingsCheckJob?.cancel()
             settingsCheckJob = serviceScope.launch {
-                delay(180L)
-                if (sessionManager.shouldBlockApps() &&
-                    (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive())
-                ) {
-                    val currentPkg = rootInActiveWindow?.packageName?.toString()
-                    if (currentPkg == packageName) {
-                        checkSettingsWindowForTamper(packageName, className, eventTitle)
+                for (waitMs in longArrayOf(180L, 350L, 650L, 900L)) {
+                    delay(waitMs)
+                    if (sessionManager.shouldBlockApps() &&
+                        (sessionManager.isStrictMode() || sessionManager.isUltraFocusActive() || sessionManager.isAntiUninstallGuardEnabled())
+                    ) {
+                        val currentPkg = rootInActiveWindow?.let { r ->
+                            val pkg = r.packageName?.toString()
+                            @Suppress("DEPRECATION")
+                            r.recycle()
+                            pkg
+                        }
+                        if (currentPkg == packageName) {
+                            val activeCls = lastSettingsClassByPkg[packageName].orEmpty().ifEmpty { effectiveClassName }
+                            if (checkSettingsWindowForTamper(packageName, activeCls, eventTitle)) {
+                                return@launch
+                            }
+                        }
                     }
                 }
             }
@@ -1556,21 +2826,42 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         className: String,
         eventTitle: String
     ): Boolean {
-        val root = rootInActiveWindow
-        val (headerSnippet, bodySnippet) = if (root != null) {
-            try {
-                collectSettingsHeaderAndBody(root, maxNodes = 90)
-            } finally {
-                @Suppress("DEPRECATION")
-                root.recycle()
-            }
-        } else {
-            "" to ""
+        if (className.contains("SettingsHomepageActivity", ignoreCase = true)) {
+            // Allow scrolling top-level Settings homepage to reach About phone / Developer options cleanly
+            return false
+        }
+        val (headerSnippet, bodySnippet) = collectWindowHeaderAndBody(
+            packageName = packageName,
+            event = null,
+            includeAllPackageWindows = true,
+            maxNodes = 700
+        ) ?: ("" to "")
+
+        val combined = "$eventTitle $headerSnippet"
+        val now = System.currentTimeMillis()
+        if (sessionManager.isAntiUninstallGuardEnabled() &&
+            isSelfUninstallOrAppInfoScreen(
+                className = className,
+                headerAndBodyText = "$combined $bodySnippet",
+                isSettingsPkg = true,
+                isInstallerPkg = false,
+                isLauncherPkg = false,
+                recentSelfAppInfoMsAgo = now - lastSelfUninstallTouchTimestamp,
+                isDeviceAdminActive = isDeviceAdminCurrentlyActive(),
+                packageName = packageName
+            )
+        ) {
+            lastSelfUninstallTouchTimestamp = now
+            triggerUninstallBlockedError(packageName, "Blocked GetBackToWork App Info / Uninstall ($className)")
+            return true
         }
 
-        if (isTamperSettingsMatch(className, "$eventTitle $headerSnippet", bodySnippet)) {
+        if ((sessionManager.isStrictMode() || sessionManager.isUltraFocusActive()) &&
+            isTamperSettingsMatch(className, combined, bodySnippet)
+        ) {
             Log.d(TAG, "Blocking tamper Settings screen ($className): $eventTitle")
             sessionManager.recordShieldDiagnostic("SETTINGS_TAMPER", packageName, "Tamper menu: $className")
+            performGlobalAction(GLOBAL_ACTION_BACK)
             blockApp(packageName, isSettingsAttempt = true)
             return true
         }
@@ -1583,6 +2874,34 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     ): Pair<String, String> {
         val headerSb = StringBuilder()
         val bodySb = StringBuilder()
+
+        // Direct native text queries catch deep/collapsed Samsung One UI App Info titles & Uninstall buttons in O(1)
+        val targetedQueries = listOf(
+            "GetBackToWork",
+            "Get Back To Work",
+            "com.getbacktowork",
+            "Uninstall",
+            "Force stop",
+            "App info",
+            "Deactivate",
+            "Device admin"
+        )
+        for (query in targetedQueries) {
+            val matches = try {
+                root.findAccessibilityNodeInfosByText(query)
+            } catch (_: Exception) {
+                emptyList()
+            } ?: emptyList()
+            for (match in matches) {
+                val t = match.text?.toString()
+                val d = match.contentDescription?.toString()
+                if (!t.isNullOrBlank()) bodySb.append(t).append(' ')
+                if (!d.isNullOrBlank()) bodySb.append(d).append(' ')
+                @Suppress("DEPRECATION")
+                match.recycle()
+            }
+        }
+
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
@@ -1596,11 +2915,14 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 viewId.contains("toolbar")
 
             val t = node.text?.toString()
-            if (!t.isNullOrBlank()) {
-                bodySb.append(t).append(' ')
-                if (isToolbarOrTitle || headerCount < 3) {
-                    headerSb.append(t).append(' ')
-                    headerCount++
+            val d = node.contentDescription?.toString()
+            for (str in listOf(t, d)) {
+                if (!str.isNullOrBlank()) {
+                    bodySb.append(str).append(' ')
+                    if (isToolbarOrTitle || headerCount < 3) {
+                        headerSb.append(str).append(' ')
+                        headerCount++
+                    }
                 }
             }
             for (i in 0 until node.childCount) {
@@ -1622,10 +2944,21 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         return headerSb.toString() to bodySb.toString()
     }
 
+    private fun isPackageInstallerPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return pkg == "com.google.android.packageinstaller" ||
+            pkg == "com.android.packageinstaller" ||
+            pkg == "com.samsung.android.packageinstaller" ||
+            pkg == "com.samsung.android.kidsinstaller" ||
+            lower.contains("packageinstaller")
+    }
+
     private fun isSystemSettingsPackage(pkg: String): Boolean {
         if (sessionManager.isSystemFrameworkOrInputService(pkg)) return false
         return pkg == "com.android.settings" ||
             pkg == "com.android.settings.intelligence" ||
+            pkg == "com.samsung.accessibility" ||
+            pkg.startsWith("com.samsung.accessibility.") ||
             pkg.startsWith("com.android.settings.") ||
             pkg.startsWith("com.samsung.android.settings")
     }

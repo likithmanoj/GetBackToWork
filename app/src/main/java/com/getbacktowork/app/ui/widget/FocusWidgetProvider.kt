@@ -10,7 +10,7 @@ import android.widget.RemoteViews
 import com.getbacktowork.app.R
 import com.getbacktowork.app.data.FocusSessionManager
 import com.getbacktowork.app.ui.MainActivity
-import com.getbacktowork.app.ui.overlay.BlockingOverlayActivity
+import com.getbacktowork.app.ui.launcher.MinimalistHomeActivity
 
 /**
  * Glanceable Android Home Screen Widget:
@@ -94,8 +94,10 @@ class FocusWidgetProvider : AppWidgetProvider() {
             if (!sessionManager.shouldBlockApps()) {
                 sessionManager.startSession(25, strictMode = true)
             }
-            val overlayIntent = Intent(context, BlockingOverlayActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            val overlayIntent = Intent(context, MinimalistHomeActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             context.startActivity(overlayIntent)
             refreshAllWidgets(context)

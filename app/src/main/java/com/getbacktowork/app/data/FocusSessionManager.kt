@@ -54,6 +54,9 @@ class FocusSessionManager internal constructor(
         val isManualHolidayEnabled: Boolean = false,
         val isAutoScheduleEnabled: Boolean = false,
         val scheduledDays: Set<Int> = setOf(java.util.Calendar.SUNDAY, java.util.Calendar.SATURDAY),
+        val plannedHolidayDates: Set<String> = emptySet(),
+        val tomorrowDate: String = "",
+        val scheduledEffectiveFromDate: String = "",
         val limitType: String = LIMIT_TYPE_REELS, // "REELS" or "MINUTES"
         val baseLimitValue: Int = 100,
         val limitValue: Int = 100,
@@ -66,7 +69,8 @@ class FocusSessionManager internal constructor(
     data class TravelState(
         val isTravelActive: Boolean = false,
         val remainingMillis: Long = 0L,
-        val durationHours: Int = 2
+        val durationHours: Int = 2,
+        val destinationNote: String = ""
     )
 
     data class UltraFocusState(
@@ -101,7 +105,9 @@ class FocusSessionManager internal constructor(
         val screenUsedMinutes: Int,
         val screenGoalMinutes: Int,
         val focusedMinutes: Int,
-        val streakDays: Int
+        val streakDays: Int,
+        val reelsWatched: Int = 0,
+        val reelsGoal: Int = DEFAULT_DAILY_REELS_GOAL
     )
 
     data class ReflectionEntry(
@@ -171,6 +177,22 @@ class FocusSessionManager internal constructor(
         val detail: String
     )
 
+    data class DistractionAppRule(
+        val label: String,
+        val category: String,
+        val packages: Set<String>,
+        val domains: Set<String>
+    )
+
+    data class DetectedDistractionApp(
+        val packageName: String,
+        val appName: String,
+        val category: String,
+        val statusLabel: String,
+        val isHardBlocked: Boolean,
+        val remainingNormalMinutes: Int?
+    )
+
     data class LauncherWallpaperState(
         val isEnabled: Boolean = false,
         val dimPercent: Int = DEFAULT_WALLPAPER_DIM_PERCENT,
@@ -217,6 +239,9 @@ class FocusSessionManager internal constructor(
     private val _dailyScreenGoalFlow = MutableStateFlow(getDailyScreenGoalMinutes())
     val dailyScreenGoalFlow: StateFlow<Int> = _dailyScreenGoalFlow.asStateFlow()
 
+    private val _dailyReelsGoalFlow = MutableStateFlow(getDailyReelsGoalCount())
+    val dailyReelsGoalFlow: StateFlow<Int> = _dailyReelsGoalFlow.asStateFlow()
+
     private val _reelsOverlayEnabledFlow = MutableStateFlow(isReelsOverlayEnabled())
     val reelsOverlayEnabledFlow: StateFlow<Boolean> = _reelsOverlayEnabledFlow.asStateFlow()
 
@@ -256,6 +281,12 @@ class FocusSessionManager internal constructor(
     private val _alwaysBlockDomainsFlow = MutableStateFlow(isAlwaysBlockDomainsEnabled())
     val alwaysBlockDomainsFlow: StateFlow<Boolean> = _alwaysBlockDomainsFlow.asStateFlow()
 
+    private val _blockShortsAlwaysFlow = MutableStateFlow(isBlockShortsAlways())
+    val blockShortsAlwaysFlow: StateFlow<Boolean> = _blockShortsAlwaysFlow.asStateFlow()
+
+    private val _alwaysEnforceSurgicalFeedsFlow = MutableStateFlow(isAlwaysEnforceSurgicalFeedsEnabled())
+    val alwaysEnforceSurgicalFeedsFlow: StateFlow<Boolean> = _alwaysEnforceSurgicalFeedsFlow.asStateFlow()
+
     private val _cooldownSecondsFlow = MutableStateFlow(getCooldownSeconds())
     val cooldownSecondsFlow: StateFlow<Int> = _cooldownSecondsFlow.asStateFlow()
 
@@ -286,12 +317,55 @@ class FocusSessionManager internal constructor(
     private val _accessibilityPausedForBankingFlow = MutableStateFlow(isAccessibilityPausedForBanking())
     val accessibilityPausedForBankingFlow: StateFlow<Boolean> = _accessibilityPausedForBankingFlow.asStateFlow()
 
+    private val _autoPauseShieldBankingFlow = MutableStateFlow(isAutoPauseShieldForBankingEnabled())
+    val autoPauseShieldBankingFlow: StateFlow<Boolean> = _autoPauseShieldBankingFlow.asStateFlow()
+
+    private val _autoSyncAppWebBlocksFlow = MutableStateFlow(isAutoSyncBlockedAppsToWebEnabled())
+    val autoSyncAppWebBlocksFlow: StateFlow<Boolean> = _autoSyncAppWebBlocksFlow.asStateFlow()
+
+    private val _normalModeAppCapMinutesFlow = MutableStateFlow(getNormalModeAppCapMinutes())
+    val normalModeAppCapMinutesFlow: StateFlow<Int> = _normalModeAppCapMinutesFlow.asStateFlow()
+
+    private val _antiUninstallGuardFlow = MutableStateFlow(isAntiUninstallGuardEnabled())
+    val antiUninstallGuardFlow: StateFlow<Boolean> = _antiUninstallGuardFlow.asStateFlow()
+
     companion object {
         const val LIMIT_TYPE_REELS = "REELS"
         const val LIMIT_TYPE_MINUTES = "MINUTES"
+        const val DEFAULT_DAILY_REELS_GOAL = 20
+        const val DEFAULT_NORMAL_MODE_APP_CAP_MINUTES = 20
         const val DEFAULT_WALLPAPER_DIM_PERCENT = 65
         const val MAX_WALLPAPER_DIM_PERCENT = 90
         const val LOCK_MODE_MIN_WALLPAPER_DIM_PERCENT = 70
+
+        val DISTRACTION_CATALOG: List<DistractionAppRule> = listOf(
+            DistractionAppRule("Reddit", "Social", setOf("com.reddit.frontpage", "com.andrewshu.android.reddit"), setOf("reddit.com", "redd.it")),
+            DistractionAppRule("YouTube", "Video & Shorts", setOf("com.google.android.youtube", "app.revanced.android.youtube"), setOf("youtube.com", "youtu.be", "m.youtube.com")),
+            DistractionAppRule("Instagram", "Social & Reels", setOf("com.instagram.android", "com.instagram.lite"), setOf("instagram.com", "instagr.am")),
+            DistractionAppRule("X (Twitter)", "Social", setOf("com.twitter.android"), setOf("x.com", "twitter.com")),
+            DistractionAppRule("TikTok", "Short Video", setOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"), setOf("tiktok.com")),
+            DistractionAppRule("Facebook", "Social & Reels", setOf("com.facebook.katana", "com.facebook.lite"), setOf("facebook.com", "fb.watch", "fb.com")),
+            DistractionAppRule("Snapchat", "Social", setOf("com.snapchat.android"), setOf("snapchat.com")),
+            DistractionAppRule("Threads", "Social", setOf("com.instagram.barcelona"), setOf("threads.net")),
+            DistractionAppRule("Pinterest", "Visual Feed", setOf("com.pinterest"), setOf("pinterest.com", "pin.it")),
+            DistractionAppRule("Discord", "Communities", setOf("com.discord"), setOf("discord.com", "discord.gg")),
+            DistractionAppRule("Twitch", "Streaming", setOf("tv.twitch.android.app"), setOf("twitch.tv")),
+            DistractionAppRule("Netflix", "OTT Streaming", setOf("com.netflix.mediaclient"), setOf("netflix.com")),
+            DistractionAppRule("Prime Video", "OTT Streaming", setOf("com.amazon.avod.thirdpartyclient", "com.amazon.amazonvideo.livingroom"), setOf("primevideo.com")),
+            DistractionAppRule("JioHotstar", "OTT Streaming", setOf("in.startv.hotstar", "com.disney.disneyplus"), setOf("hotstar.com", "disneyplus.com")),
+            DistractionAppRule("JioCinema", "OTT Streaming", setOf("com.jio.media.ondemand"), setOf("jiocinema.com")),
+            DistractionAppRule("SonyLIV", "OTT Streaming", setOf("com.sonyliv"), setOf("sonyliv.com"))
+        )
+
+        private val BROWSER_PACKAGE_HINTS = listOf(
+            "chrome", "sbrowser", "firefox", "brave", "opera", "duckduckgo", "emmx", "kiwi", "vivaldi", "browser"
+        )
+
+        private val GENERIC_DOMAIN_TOKENS = setOf(
+            "news", "mail", "docs", "blog", "live", "play", "chat", "shop",
+            "game", "apps", "home", "wiki", "bank", "work", "search", "cloud",
+            "video", "music", "auth", "login", "store", "maps", "meet"
+        )
 
         private const val KEY_IS_ACTIVE = "key_is_active"
         private const val KEY_END_TIME = "key_end_time"
@@ -303,6 +377,7 @@ class FocusSessionManager internal constructor(
         private const val KEY_BLOCK_INCOGNITO_ENABLED = "key_block_incognito_enabled"
         private const val KEY_TRAVEL_END_TIME = "key_travel_end_time"
         private const val KEY_TRAVEL_DURATION_HOURS = "key_travel_duration_hours"
+        private const val KEY_TRAVEL_NOTE = "key_travel_note"
         private const val MAX_DAILY_EMERGENCY_PASSES = 2
         private const val KEY_EMERGENCY_PASS_END_TIME = "key_emergency_pass_end_time"
         private const val KEY_EMERGENCY_PASS_DATE = "key_emergency_pass_date"
@@ -313,6 +388,8 @@ class FocusSessionManager internal constructor(
         private const val KEY_HOLIDAY_MANUAL_ENABLED = "key_holiday_manual_enabled"
         private const val KEY_HOLIDAY_AUTO_SCHEDULE = "key_holiday_auto_schedule"
         private const val KEY_HOLIDAY_SCHEDULED_DAYS = "key_holiday_scheduled_days"
+        private const val KEY_HOLIDAY_PLANNED_DATES = "key_holiday_planned_dates"
+        private const val KEY_HOLIDAY_SCHED_EFFECTIVE_FROM = "key_holiday_sched_effective_from"
         private const val KEY_HOLIDAY_LIMIT_TYPE = "key_holiday_limit_type"
         private const val KEY_HOLIDAY_REELS_LIMIT_VALUE = "key_holiday_reels_limit_value"
         private const val KEY_HOLIDAY_MINUTES_LIMIT_VALUE = "key_holiday_minutes_limit_value"
@@ -335,6 +412,7 @@ class FocusSessionManager internal constructor(
 
         private const val KEY_DAILY_LOGS_DATA = "key_daily_logs_data"
         private const val KEY_DAILY_SCREEN_GOAL_MINUTES = "key_daily_screen_goal_minutes"
+        private const val KEY_DAILY_REELS_GOAL_COUNT = "key_daily_reels_goal_count"
         private const val KEY_REELS_OVERLAY_ENABLED = "key_reels_overlay_enabled"
         private const val KEY_DAILY_GOAL_REMINDER_ENABLED = "key_daily_goal_reminder_enabled"
         private const val KEY_TRAVEL_REELS_COUNT = "key_travel_reels_count"
@@ -349,6 +427,10 @@ class FocusSessionManager internal constructor(
         private const val KEY_LAUNCHER_WALLPAPER_DIM = "key_launcher_wallpaper_dim"
         private const val KEY_LAUNCHER_WALLPAPER_VERSION = "key_launcher_wallpaper_version"
         private const val KEY_ACCESSIBILITY_PAUSED_BANKING = "key_accessibility_paused_banking"
+        private const val KEY_AUTO_PAUSE_SHIELD_BANKING = "key_auto_pause_shield_banking"
+        private const val KEY_AUTO_SYNC_APP_WEB_BLOCKS = "key_auto_sync_app_web_blocks"
+        private const val KEY_NORMAL_MODE_APP_CAP_MINUTES = "key_normal_mode_app_cap_minutes"
+        private const val KEY_ANTI_UNINSTALL_GUARD = "key_anti_uninstall_guard"
 
         private const val KEY_LIFE_GOALS = "key_life_goals"
         private const val KEY_WORK_SCHED_ENABLED = "key_work_sched_enabled"
@@ -364,6 +446,8 @@ class FocusSessionManager internal constructor(
         private const val KEY_BLOCK_SOCIAL_ALGO = "key_block_social_algo"
         private const val KEY_BLOCKED_DOMAINS = "key_blocked_domains"
         private const val KEY_ALWAYS_BLOCK_DOMAINS = "key_always_block_domains"
+        private const val KEY_BLOCK_SHORTS_ALWAYS = "key_block_shorts_always"
+        private const val KEY_ALWAYS_ENFORCE_SURGICAL_FEEDS = "key_always_enforce_surgical_feeds"
         private const val KEY_COOLDOWN_SECONDS = "key_cooldown_seconds"
         private const val KEY_COOLDOWN_PACKAGES = "key_cooldown_packages"
         private const val KEY_COOLDOWN_PASSES = "key_cooldown_passes"
@@ -375,6 +459,39 @@ class FocusSessionManager internal constructor(
         private const val KEY_APP_TODAY_USAGE = "key_app_today_usage"
         private const val KEY_APP_USAGE_DATE = "key_app_usage_date"
         private const val KEY_SHIELD_DIAGNOSTICS = "key_shield_diagnostics"
+
+        private val EXACT_DIALER_OR_EMERGENCY_PACKAGES = setOf(
+            "com.android.phone",
+            "com.android.dialer",
+            "com.google.android.dialer",
+            "com.samsung.android.dialer",
+            "com.samsung.android.incallui",
+            "com.android.incallui",
+            "com.android.server.telecom",
+            "com.samsung.android.telecom",
+            "com.android.providers.telephony",
+            "com.samsung.android.app.telephonyui",
+            "com.samsung.android.telephonyui",
+            "com.sec.android.app.telephonyui",
+            "com.oneplus.dialer",
+            "com.oplus.dialer",
+            "com.miui.dialer",
+            "com.asus.dialer",
+            "com.sonyericsson.android.socialphonebook",
+            "com.android.emergency",
+            "com.google.android.apps.safetyhub",
+            "com.samsung.android.app.sos"
+        )
+
+        private val DIALER_NAMESPACE_PREFIXES = listOf(
+            "com.android.dialer.",
+            "com.google.android.dialer.",
+            "com.samsung.android.dialer.",
+            "com.android.incallui.",
+            "com.samsung.android.incallui.",
+            "com.android.server.telecom.",
+            "com.samsung.android.telecom."
+        )
 
         val REALITY_CHECK_QUOTES = listOf(
             "Cold Turkey means zero retreat. You committed for 24 hours. No quitting, no excuses, no surrendering to cheap dopamine.",
@@ -512,6 +629,15 @@ class FocusSessionManager internal constructor(
         return sdf.format(java.util.Date(clock()))
     }
 
+    fun getTomorrowDateString(): String {
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = clock()
+            add(java.util.Calendar.DAY_OF_YEAR, 1)
+        }
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+        return sdf.format(cal.time)
+    }
+
     fun isEmergencyPassActive(): Boolean {
         val passEndTime = prefs.getLong(KEY_EMERGENCY_PASS_END_TIME, 0L)
         val now = clock()
@@ -625,6 +751,28 @@ class FocusSessionManager internal constructor(
 
     fun isWhitelistLocked(): Boolean {
         return (isSessionActive() && isStrictMode()) || isUltraFocusActive()
+    }
+
+    /**
+     * True whenever a strict or enforced lock is active (Strict Focus session even during an Emergency
+     * Pass, Cold Turkey / Ultra Focus even during its 30m Emergency window, an active Work/Sleep
+     * schedule, or active blocking), preventing disabling guards, filters, or Accessibility pause.
+     */
+    fun isSecurityLockActive(): Boolean {
+        return isWhitelistLocked() || isScheduledFocusActiveNow() || shouldBlockApps()
+    }
+
+    private fun updateLockedFilterBoolean(
+        key: String,
+        flow: MutableStateFlow<Boolean>,
+        enabled: Boolean
+    ): Boolean {
+        if (!enabled && isSecurityLockActive()) {
+            return false
+        }
+        prefs.edit().putBoolean(key, enabled).commit()
+        flow.value = enabled
+        return true
     }
 
     fun setAllowedPackages(packages: Set<String>): Boolean {
@@ -743,10 +891,8 @@ class FocusSessionManager internal constructor(
             lower.contains("autofill")
         ) return true
 
-        // 8. OEM Assistant / Edge Services (Samsung)
-        if (lower == "com.samsung.android.app.cocktailbarservice" ||
-            lower.startsWith("com.samsung.android.game.")
-        ) return true
+        // 8. OEM Assistant / Edge Services (Samsung Edge Panel only; never blanket-allow Game Hub)
+        if (lower == "com.samsung.android.app.cocktailbarservice") return true
 
         // 9. Essential Non-Addictive OS Utilities, QR Scanners, 2FA & Connectivity
         if (isEssentialSystemUtility(lower)) return true
@@ -841,19 +987,15 @@ class FocusSessionManager internal constructor(
     }
 
     private fun isDialerOrEmergencyPackage(pkg: String): Boolean {
+        val defaultDialer = getDefaultDialerPackage()
+        if (pkg == defaultDialer) return true
+
         val lower = pkg.lowercase()
-        if (lower.contains("dialer") ||
-            lower.contains("incall") ||
-            lower.contains("telecom") ||
-            lower.contains("telephony") ||
-            lower.contains("phone") ||
-            lower.contains("emergency")
+        if (lower in EXACT_DIALER_OR_EMERGENCY_PACKAGES ||
+            DIALER_NAMESPACE_PREFIXES.any { lower.startsWith(it) }
         ) {
             return true
         }
-
-        val defaultDialer = getDefaultDialerPackage()
-        if (pkg == defaultDialer) return true
 
         return false
     }
@@ -936,19 +1078,15 @@ class FocusSessionManager internal constructor(
         return prefs.getBoolean(KEY_ADULT_FILTER_ENABLED, true)
     }
 
-    fun setAdultFilterEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_ADULT_FILTER_ENABLED, enabled).commit()
-        _adultFilterFlow.value = enabled
-    }
+    fun setAdultFilterEnabled(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_ADULT_FILTER_ENABLED, _adultFilterFlow, enabled)
 
     fun isBlockIncognitoEnabled(): Boolean {
         return prefs.getBoolean(KEY_BLOCK_INCOGNITO_ENABLED, true)
     }
 
-    fun setBlockIncognitoEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BLOCK_INCOGNITO_ENABLED, enabled).commit()
-        _blockIncognitoFlow.value = enabled
-    }
+    fun setBlockIncognitoEnabled(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_BLOCK_INCOGNITO_ENABLED, _blockIncognitoFlow, enabled)
 
     private fun getWorkEssentialsPackageSet(): Set<String> {
         val knownWork = setOf(
@@ -1005,7 +1143,13 @@ class FocusSessionManager internal constructor(
     }
 
     fun setHolidayMasterEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_HOLIDAY_MASTER_ENABLED, enabled).commit()
+        val wasEnabled = isHolidayMasterEnabled()
+        val editor = prefs.edit().putBoolean(KEY_HOLIDAY_MASTER_ENABLED, enabled)
+        if (enabled && !wasEnabled) {
+            // Same-day activation cannot turn today into an instant holiday; schedule takes effect tomorrow+
+            editor.putString(KEY_HOLIDAY_SCHED_EFFECTIVE_FROM, getTomorrowDateString())
+        }
+        editor.commit()
         refreshHolidayState()
     }
 
@@ -1014,9 +1158,46 @@ class FocusSessionManager internal constructor(
     }
 
     fun setHolidayAutoScheduleEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_HOLIDAY_AUTO_SCHEDULE, enabled).commit()
+        val wasEnabled = isHolidayAutoScheduleEnabled()
+        val editor = prefs.edit().putBoolean(KEY_HOLIDAY_AUTO_SCHEDULE, enabled)
+        if (enabled && !wasEnabled) {
+            editor.putString(KEY_HOLIDAY_SCHED_EFFECTIVE_FROM, getTomorrowDateString())
+        }
+        editor.commit()
         refreshHolidayState()
     }
+
+    fun getPlannedHolidayDates(): Set<String> {
+        val today = getTodayDateString()
+        val raw = prefs.getStringSet(KEY_HOLIDAY_PLANNED_DATES, emptySet()) ?: emptySet()
+        return raw.filter { it >= today }.toSet()
+    }
+
+    /**
+     * Enforces the 1-day-ahead rule: only dates strictly after today (tomorrow+) may be planned
+     * as Holidays, preventing same-day impulsive Holiday activation.
+     */
+    fun scheduleHolidayDate(dateStr: String): Boolean {
+        val clean = dateStr.trim()
+        val today = getTodayDateString()
+        if (clean <= today) return false
+        val updated = getPlannedHolidayDates().toMutableSet().apply { add(clean) }
+        prefs.edit().putStringSet(KEY_HOLIDAY_PLANNED_DATES, HashSet(updated)).commit()
+        refreshHolidayState()
+        return true
+    }
+
+    fun unscheduleHolidayDate(dateStr: String): Boolean {
+        val clean = dateStr.trim()
+        val today = getTodayDateString()
+        if (clean <= today) return false
+        val updated = getPlannedHolidayDates().toMutableSet().apply { remove(clean) }
+        prefs.edit().putStringSet(KEY_HOLIDAY_PLANNED_DATES, HashSet(updated)).commit()
+        refreshHolidayState()
+        return true
+    }
+
+    fun isHolidayPlannedForTomorrow(): Boolean = getPlannedHolidayDates().contains(getTomorrowDateString())
 
     fun isHolidayToday(): Boolean {
         // If Travel Mode or Ultra Focus is active, Holiday Mode is suspended
@@ -1025,22 +1206,30 @@ class FocusSessionManager internal constructor(
         // If master switch is OFF, Holiday Mode NEVER runs!
         if (!isHolidayMasterEnabled()) return false
 
-        // Manual today override
-        if (prefs.getBoolean(KEY_HOLIDAY_MANUAL_ENABLED, false)) return true
+        val today = getTodayDateString()
+        if (getPlannedHolidayDates().contains(today)) return true
 
-        // Auto schedule on selected days
+        // Auto schedule runs only from the effective date onward (changes made today take effect tomorrow+)
         if (isHolidayAutoScheduleEnabled()) {
-            val cal = java.util.Calendar.getInstance().apply { timeInMillis = clock() }
-            val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
-            return getHolidayScheduledDays().contains(dayOfWeek)
+            val effectiveFrom = prefs.getString(KEY_HOLIDAY_SCHED_EFFECTIVE_FROM, "").orEmpty()
+            if (effectiveFrom.isEmpty() || today >= effectiveFrom) {
+                val cal = java.util.Calendar.getInstance().apply { timeInMillis = clock() }
+                val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
+                return getHolidayScheduledDays().contains(dayOfWeek)
+            }
         }
 
         return false
     }
 
+    /** Plans or unplans tomorrow as a Holiday (cannot force today to become a holiday on impulse). */
     fun setHolidayManualEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_HOLIDAY_MANUAL_ENABLED, enabled).commit()
-        refreshHolidayState()
+        val tomorrow = getTomorrowDateString()
+        if (enabled) {
+            scheduleHolidayDate(tomorrow)
+        } else {
+            unscheduleHolidayDate(tomorrow)
+        }
     }
 
     fun isHolidaySnoozed(): Boolean {
@@ -1076,12 +1265,19 @@ class FocusSessionManager internal constructor(
 
     fun toggleHolidayScheduledDay(day: Int) {
         val current = getHolidayScheduledDays().toMutableSet()
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = clock() }
+        val todayDow = cal.get(java.util.Calendar.DAY_OF_WEEK)
+        val editor = prefs.edit()
         if (current.contains(day)) {
             current.remove(day)
         } else {
             current.add(day)
+            if (day == todayDow) {
+                editor.putString(KEY_HOLIDAY_SCHED_EFFECTIVE_FROM, getTomorrowDateString())
+            }
         }
-        setHolidayScheduledDays(current)
+        editor.putStringSet(KEY_HOLIDAY_SCHEDULED_DAYS, current.map { it.toString() }.toSet()).commit()
+        refreshHolidayState()
     }
 
     fun getHolidayLimitType(): String {
@@ -1205,9 +1401,12 @@ class FocusSessionManager internal constructor(
         checkAndResetDailyHolidayCounters()
         val master = isHolidayMasterEnabled()
         val active = isHolidayToday()
-        val manual = prefs.getBoolean(KEY_HOLIDAY_MANUAL_ENABLED, false)
+        val manual = isHolidayPlannedForTomorrow()
         val autoSched = isHolidayAutoScheduleEnabled()
         val days = getHolidayScheduledDays()
+        val plannedDates = getPlannedHolidayDates()
+        val tomorrow = getTomorrowDateString()
+        val effectiveFrom = prefs.getString(KEY_HOLIDAY_SCHED_EFFECTIVE_FROM, "").orEmpty()
         val type = getHolidayLimitType()
         val baseLimit = getHolidayBaseLimitValue()
         val limit = baseLimit + getDailyHolidayExtension(type)
@@ -1221,6 +1420,9 @@ class FocusSessionManager internal constructor(
             isManualHolidayEnabled = manual,
             isAutoScheduleEnabled = autoSched,
             scheduledDays = days,
+            plannedHolidayDates = plannedDates,
+            tomorrowDate = tomorrow,
+            scheduledEffectiveFromDate = effectiveFrom,
             limitType = type,
             baseLimitValue = baseLimit,
             limitValue = limit,
@@ -1285,28 +1487,33 @@ class FocusSessionManager internal constructor(
         return if (diff > 0) diff else 0L
     }
 
-    fun activateTravelMode(durationHours: Int = 2): Boolean {
+    fun activateTravelMode(durationHours: Int = 2, destinationNote: String = ""): Boolean {
         // Anti-bypass: Never allow activating Travel Mode during Strict Focus OR Ultra Focus!
         if ((isSessionActive() && isStrictMode()) || isUltraFocusActive()) {
             return false
         }
-        return activateTravelWindowInternal(durationHours * 60 * 60 * 1000L, durationHours)
+        return activateTravelWindowInternal(durationHours * 60 * 60 * 1000L, durationHours, destinationNote)
     }
 
-    fun activateTravelModeMinutes(durationMinutes: Int = 30): Boolean {
+    fun activateTravelModeMinutes(durationMinutes: Int = 30, destinationNote: String = ""): Boolean {
         // Anti-bypass: Never allow activating Travel Mode during Strict Focus OR Ultra Focus!
         if ((isSessionActive() && isStrictMode()) || isUltraFocusActive()) {
             return false
         }
-        return activateTravelWindowInternal(durationMinutes * 60 * 1000L, 0)
+        return activateTravelWindowInternal(durationMinutes * 60 * 1000L, 0, destinationNote)
     }
 
-    private fun activateTravelWindowInternal(durationMillis: Long, durationHoursMeta: Int): Boolean {
+    private fun activateTravelWindowInternal(
+        durationMillis: Long,
+        durationHoursMeta: Int,
+        destinationNote: String = ""
+    ): Boolean {
         val now = clock()
         val endTime = now + durationMillis
         prefs.edit()
             .putLong(KEY_TRAVEL_END_TIME, endTime)
             .putInt(KEY_TRAVEL_DURATION_HOURS, durationHoursMeta)
+            .putString(KEY_TRAVEL_NOTE, destinationNote.trim().take(60))
             .commit()
         refreshTravelState()
         refreshUltraFocusState()
@@ -1314,7 +1521,7 @@ class FocusSessionManager internal constructor(
     }
 
     fun endTravelMode() {
-        prefs.edit().remove(KEY_TRAVEL_END_TIME).commit()
+        prefs.edit().remove(KEY_TRAVEL_END_TIME).remove(KEY_TRAVEL_NOTE).commit()
         refreshTravelState()
         refreshUltraFocusState()
     }
@@ -1378,10 +1585,8 @@ class FocusSessionManager internal constructor(
         return prefs.getInt(KEY_LONG_VIDEO_MINUTES_COUNT, 0)
     }
 
-    fun isTravelLifeReminderDue(): Boolean {
-        if (!isTravelModeActive() || isUltraFocusActive() || isHolidaySnoozed()) return false
-        return getTravelScreenMinutesUsed() >= 30 || getTravelReelsScrolled() >= 25
-    }
+    /** Travel Mode has no interrupting limits; it only tracks counts passively for personal awareness. */
+    fun isTravelLifeReminderDue(): Boolean = false
 
     fun getActiveReelsOverlayCount(): Int {
         return when {
@@ -1399,10 +1604,12 @@ class FocusSessionManager internal constructor(
         val active = isTravelModeActive()
         val remaining = getTravelRemainingMillis()
         val hours = prefs.getInt(KEY_TRAVEL_DURATION_HOURS, 2)
+        val note = if (active) prefs.getString(KEY_TRAVEL_NOTE, "").orEmpty() else ""
         return TravelState(
             isTravelActive = active,
             remainingMillis = remaining,
-            durationHours = hours
+            durationHours = hours,
+            destinationNote = note
         )
     }
 
@@ -1410,7 +1617,30 @@ class FocusSessionManager internal constructor(
     // ULTRA FOCUS MODE (Cold Turkey Whitelist Lockdown)
     // -------------------------------------------------------------
     fun isUltraFocusActive(): Boolean {
-        return prefs.getBoolean(KEY_ULTRA_FOCUS_ENABLED, false)
+        if (!prefs.getBoolean(KEY_ULTRA_FOCUS_ENABLED, false)) return false
+        val startTime = prefs.getLong(KEY_ULTRA_FOCUS_START_TIME, 0L)
+        if (startTime > 0L) {
+            val durationHours = getUltraFocusDurationHours()
+            val endTime = startTime + durationHours * 60L * 60L * 1000L
+            if (clock() >= endTime) {
+                syncUltraFocusCreditsUpTo(endTime)
+                prefs.edit()
+                    .putBoolean(KEY_ULTRA_FOCUS_ENABLED, false)
+                    .putLong(KEY_ULTRA_FOCUS_START_TIME, 0L)
+                    .putLong(KEY_ULTRA_CREDIT_LAST_TIME, 0L)
+                    .remove(KEY_ULTRA_TRANSIT_END_TIME)
+                    .commit()
+                _ultraFocusStateFlow.value = UltraFocusState(
+                    isEnabled = false,
+                    durationHours = durationHours,
+                    canQuitNormally = true,
+                    hasUsedEmergency30mToday = hasUsedEmergency30mToday()
+                )
+                notifyWidgets()
+                return false
+            }
+        }
+        return true
     }
 
     fun startUltraFocusNow(durationHours: Int = 24) {
@@ -1527,17 +1757,21 @@ class FocusSessionManager internal constructor(
 
     private fun syncUltraFocusCredits() {
         if (!isUltraFocusActive()) return
-        val now = clock()
+        syncUltraFocusCreditsUpTo(clock())
+    }
+
+    private fun syncUltraFocusCreditsUpTo(limitTime: Long) {
+        val effectiveNow = minOf(clock(), limitTime)
         val last = prefs.getLong(KEY_ULTRA_CREDIT_LAST_TIME, 0L)
         val start = prefs.getLong(KEY_ULTRA_FOCUS_START_TIME, 0L)
         val base = if (last > 0L) last else start
         if (base <= 0L) return
 
-        val elapsedMillis = (now - base).coerceAtLeast(0L)
+        val elapsedMillis = (effectiveNow - base).coerceAtLeast(0L)
         val elapsedMins = (elapsedMillis / 60_000L).toInt()
         if (elapsedMins > 0) {
             val remainderMillis = elapsedMillis % 60_000L
-            prefs.edit().putLong(KEY_ULTRA_CREDIT_LAST_TIME, now - remainderMillis).commit()
+            prefs.edit().putLong(KEY_ULTRA_CREDIT_LAST_TIME, effectiveNow - remainderMillis).commit()
             if (!isTravelModeActive()) {
                 addFocusedMinutesToDiary(elapsedMins, isColdTurkey = true)
             }
@@ -1586,6 +1820,16 @@ class FocusSessionManager internal constructor(
         val clamped = minutes.coerceIn(15, 240)
         prefs.edit().putInt(KEY_DAILY_SCREEN_GOAL_MINUTES, clamped).commit()
         _dailyScreenGoalFlow.value = clamped
+    }
+
+    fun getDailyReelsGoalCount(): Int {
+        return prefs.getInt(KEY_DAILY_REELS_GOAL_COUNT, DEFAULT_DAILY_REELS_GOAL).coerceIn(5, 100)
+    }
+
+    fun setDailyReelsGoalCount(count: Int) {
+        val clamped = count.coerceIn(5, 100)
+        prefs.edit().putInt(KEY_DAILY_REELS_GOAL_COUNT, clamped).commit()
+        _dailyReelsGoalFlow.value = clamped
     }
 
     fun isReelsOverlayEnabled(): Boolean {
@@ -1731,7 +1975,7 @@ class FocusSessionManager internal constructor(
     // UPI / BANKING ACCESSIBILITY PAUSE STATE
     // -------------------------------------------------------------
 
-    fun canPauseAccessibilityForBanking(): Boolean = !shouldBlockApps()
+    fun canPauseAccessibilityForBanking(): Boolean = !isSecurityLockActive()
 
     fun isAccessibilityPausedForBanking(): Boolean {
         return prefs.getBoolean(KEY_ACCESSIBILITY_PAUSED_BANKING, false)
@@ -1748,6 +1992,46 @@ class FocusSessionManager internal constructor(
         prefs.edit().putBoolean(KEY_ACCESSIBILITY_PAUSED_BANKING, paused).commit()
         _accessibilityPausedForBankingFlow.value = paused
         return true
+    }
+
+    fun isAutoPauseShieldForBankingEnabled(): Boolean {
+        return prefs.getBoolean(KEY_AUTO_PAUSE_SHIELD_BANKING, true)
+    }
+
+    fun setAutoPauseShieldForBankingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_PAUSE_SHIELD_BANKING, enabled).commit()
+        _autoPauseShieldBankingFlow.value = enabled
+    }
+
+    /**
+     * Identifies UPI & Indian/global banking apps (BHIM, GPay, PhonePe, Paytm, bank portals)
+     * that enforce strict NPCI Accessibility checks so the launcher can auto-pause before opening.
+     */
+    fun isBankingOrUpiPackage(packageName: String): Boolean {
+        val lower = packageName.lowercase()
+        return lower == "in.org.npci.upiapp" ||
+            lower == "com.google.android.apps.nbu.paisa.user" ||
+            lower == "com.phonepe.app" ||
+            lower == "net.one97.paytm" ||
+            lower == "com.dreamplug.androidapp" ||
+            lower == "com.csam.icici.bank.imobile" ||
+            lower == "com.sbi.lotusintouch" ||
+            lower == "com.sbi.upi" ||
+            lower == "com.snapwork.hdfc" ||
+            lower == "com.axis.mobile" ||
+            lower == "com.msf.kbank.mobile" ||
+            lower == "com.bankofbaroda.mconnect" ||
+            lower == "com.infrasofttech.centralbank" ||
+            lower == "com.canarabank.mobility" ||
+            lower == "com.upi.axispay" ||
+            lower.contains("npci.upi") ||
+            lower.contains("bhim") ||
+            lower.contains(".yono") ||
+            lower.contains("hdfcbank") ||
+            lower.contains("icicibank") ||
+            lower.contains("kotakbank") ||
+            lower.contains("mobikwik") ||
+            lower.contains("freecharge")
     }
 
     fun addScreenMinutesUsed(minutes: Int = 1, isDistracting: Boolean = false) {
@@ -1802,10 +2086,20 @@ class FocusSessionManager internal constructor(
         return getTodayDiaryEntry().screenMinutes >= getDailyScreenGoalMinutes()
     }
 
+    fun isDailyReelsGoalExceeded(): Boolean {
+        return getTodayReelsWatched() >= getDailyReelsGoalCount()
+    }
+
     fun isDailyGoalCheckInDue(): Boolean {
         if (!isDailyGoalReminderEnabled()) return false
         if (shouldBlockApps() || isHolidayToday() || isTravelModeActive() || isHolidaySnoozed()) return false
         return isDailyScreenGoalExceeded()
+    }
+
+    fun isEverydayReelsCheckInDue(): Boolean {
+        if (!isDailyGoalReminderEnabled()) return false
+        if (shouldBlockApps() || isHolidayToday() || isTravelModeActive() || isHolidaySnoozed()) return false
+        return isDailyReelsGoalExceeded()
     }
 
     fun getDiaryEntries(): List<DailyDiaryEntry> {
@@ -1847,11 +2141,15 @@ class FocusSessionManager internal constructor(
     fun getDailyCoachAdvice(): CoachAdvice {
         val today = getTodayDiaryEntry()
         val goal = getDailyScreenGoalMinutes()
+        val reelsGoal = getDailyReelsGoalCount()
         val used = today.screenMinutes
         val focused = today.focusedMinutes
+        val reels = today.reelsWatched
         val streak = getCurrentStreakDays()
 
         val remainingBudget = (goal - used).coerceAtLeast(0)
+        val everydayReelsExceeded = !isHolidayToday() && !isTravelModeActive() && reels >= reelsGoal
+        val everydayReelsCaution = !isHolidayToday() && !isTravelModeActive() && reels >= (reelsGoal * 0.75f).toInt()
         return when {
             isUltraFocusActive() -> CoachAdvice(
                 headline = "Cold Turkey locked in",
@@ -1860,7 +2158,9 @@ class FocusSessionManager internal constructor(
                 screenUsedMinutes = used,
                 screenGoalMinutes = goal,
                 focusedMinutes = focused,
-                streakDays = streak
+                streakDays = streak,
+                reelsWatched = reels,
+                reelsGoal = reelsGoal
             )
             used >= goal -> CoachAdvice(
                 headline = "Screen budget exceeded (${used}m / ${goal}m)",
@@ -1869,16 +2169,31 @@ class FocusSessionManager internal constructor(
                 screenUsedMinutes = used,
                 screenGoalMinutes = goal,
                 focusedMinutes = focused,
-                streakDays = streak
+                streakDays = streak,
+                reelsWatched = reels,
+                reelsGoal = reelsGoal
             )
-            used >= (goal * 0.7f).toInt() -> CoachAdvice(
-                headline = "${remainingBudget}m left under your ${goal}m cap",
+            everydayReelsExceeded -> CoachAdvice(
+                headline = "Reels limit hit ($reels / $reelsGoal Reels)",
+                detail = "Step out of short-form feeds or start a 25m Focus session to protect your day.",
+                level = AdviceLevel.LOCK_RECOMMENDED,
+                screenUsedMinutes = used,
+                screenGoalMinutes = goal,
+                focusedMinutes = focused,
+                streakDays = streak,
+                reelsWatched = reels,
+                reelsGoal = reelsGoal
+            )
+            used >= (goal * 0.7f).toInt() || everydayReelsCaution -> CoachAdvice(
+                headline = if (everydayReelsCaution) "$reels / $reelsGoal Reels today" else "${remainingBudget}m left under your ${goal}m cap",
                 detail = "Stay below 1 hr on the screen and finish your top priority work.",
                 level = AdviceLevel.CAUTION,
                 screenUsedMinutes = used,
                 screenGoalMinutes = goal,
                 focusedMinutes = focused,
-                streakDays = streak
+                streakDays = streak,
+                reelsWatched = reels,
+                reelsGoal = reelsGoal
             )
             focused == 0 -> CoachAdvice(
                 headline = "Keep phone time under ${goal}m today",
@@ -1887,7 +2202,9 @@ class FocusSessionManager internal constructor(
                 screenUsedMinutes = used,
                 screenGoalMinutes = goal,
                 focusedMinutes = focused,
-                streakDays = streak
+                streakDays = streak,
+                reelsWatched = reels,
+                reelsGoal = reelsGoal
             )
             else -> CoachAdvice(
                 headline = "On track · ${remainingBudget}m budget left",
@@ -1896,7 +2213,9 @@ class FocusSessionManager internal constructor(
                 screenUsedMinutes = used,
                 screenGoalMinutes = goal,
                 focusedMinutes = focused,
-                streakDays = streak
+                streakDays = streak,
+                reelsWatched = reels,
+                reelsGoal = reelsGoal
             )
         }
     }
@@ -2032,33 +2351,73 @@ class FocusSessionManager internal constructor(
         _scheduleConfigFlow.value = getScheduleConfigInternal()
     }
 
+    private fun isWindowActiveAt(
+        timeMs: Long,
+        startMinute: Int,
+        endMinute: Int,
+        activeDays: Set<Int>
+    ): Boolean {
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = timeMs }
+        val nowMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+        val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
+        val prevDay = (cal.clone() as java.util.Calendar).apply {
+            add(java.util.Calendar.DAY_OF_YEAR, -1)
+        }.get(java.util.Calendar.DAY_OF_WEEK)
+        return isTimeInScheduleWindow(nowMin, startMinute, endMinute, dayOfWeek, prevDay, activeDays)
+    }
+
     fun setWorkSchedule(
         enabled: Boolean,
         startMinute: Int = _scheduleConfigFlow.value.workStartMinute,
         endMinute: Int = _scheduleConfigFlow.value.workEndMinute,
         days: Set<Int> = _scheduleConfigFlow.value.workDays
-    ) {
+    ): Boolean {
+        val cfg = getScheduleConfigInternal()
+        val clampedStart = startMinute.coerceIn(0, 1439)
+        val clampedEnd = endMinute.coerceIn(0, 1439)
+        if (!enabled && (cfg.isWorkActiveNow || (cfg.workEnabled && isWhitelistLocked()))) {
+            return false
+        }
+        if (cfg.isWorkActiveNow && !isWindowActiveAt(clock(), clampedStart, clampedEnd, days)) {
+            return false
+        }
         val dayStr = days.joinToString(",")
         prefs.edit()
             .putBoolean(KEY_WORK_SCHED_ENABLED, enabled)
-            .putInt(KEY_WORK_SCHED_START, startMinute.coerceIn(0, 1439))
-            .putInt(KEY_WORK_SCHED_END, endMinute.coerceIn(0, 1439))
+            .putInt(KEY_WORK_SCHED_START, clampedStart)
+            .putInt(KEY_WORK_SCHED_END, clampedEnd)
             .putString(KEY_WORK_SCHED_DAYS, dayStr)
             .commit()
         refreshScheduleState()
+        return true
     }
 
     fun setSleepSchedule(
         enabled: Boolean,
         startMinute: Int = _scheduleConfigFlow.value.sleepStartMinute,
         endMinute: Int = _scheduleConfigFlow.value.sleepEndMinute
-    ) {
+    ): Boolean {
+        val cfg = getScheduleConfigInternal()
+        val clampedStart = startMinute.coerceIn(0, 1439)
+        val clampedEnd = endMinute.coerceIn(0, 1439)
+        if (!enabled && (cfg.isSleepActiveNow || (cfg.sleepEnabled && isWhitelistLocked()))) {
+            return false
+        }
+        val allDays = setOf(
+            java.util.Calendar.SUNDAY, java.util.Calendar.MONDAY, java.util.Calendar.TUESDAY,
+            java.util.Calendar.WEDNESDAY, java.util.Calendar.THURSDAY, java.util.Calendar.FRIDAY,
+            java.util.Calendar.SATURDAY
+        )
+        if (cfg.isSleepActiveNow && !isWindowActiveAt(clock(), clampedStart, clampedEnd, allDays)) {
+            return false
+        }
         prefs.edit()
             .putBoolean(KEY_SLEEP_SCHED_ENABLED, enabled)
-            .putInt(KEY_SLEEP_SCHED_START, startMinute.coerceIn(0, 1439))
-            .putInt(KEY_SLEEP_SCHED_END, endMinute.coerceIn(0, 1439))
+            .putInt(KEY_SLEEP_SCHED_START, clampedStart)
+            .putInt(KEY_SLEEP_SCHED_END, clampedEnd)
             .commit()
         refreshScheduleState()
+        return true
     }
 
     fun isScheduledFocusActiveNow(): Boolean {
@@ -2087,20 +2446,14 @@ class FocusSessionManager internal constructor(
         val sleepStart = prefs.getInt(KEY_SLEEP_SCHED_START, 23 * 60)
         val sleepEnd = prefs.getInt(KEY_SLEEP_SCHED_END, 7 * 60)
 
-        val cal = java.util.Calendar.getInstance().apply { timeInMillis = clock() }
-        val nowMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
-        val dayOfWeek = cal.get(java.util.Calendar.DAY_OF_WEEK)
-        val prevDay = (cal.clone() as java.util.Calendar).apply {
-            add(java.util.Calendar.DAY_OF_YEAR, -1)
-        }.get(java.util.Calendar.DAY_OF_WEEK)
-
-        val isWorkNow = workEnabled && isTimeInScheduleWindow(nowMin, workStart, workEnd, dayOfWeek, prevDay, workDays)
+        val nowMs = clock()
+        val isWorkNow = workEnabled && isWindowActiveAt(nowMs, workStart, workEnd, workDays)
         val allDays = setOf(
             java.util.Calendar.SUNDAY, java.util.Calendar.MONDAY, java.util.Calendar.TUESDAY,
             java.util.Calendar.WEDNESDAY, java.util.Calendar.THURSDAY, java.util.Calendar.FRIDAY,
             java.util.Calendar.SATURDAY
         )
-        val isSleepNow = sleepEnabled && isTimeInScheduleWindow(nowMin, sleepStart, sleepEnd, dayOfWeek, prevDay, allDays)
+        val isSleepNow = sleepEnabled && isWindowActiveAt(nowMs, sleepStart, sleepEnd, allDays)
 
         return FocusScheduleConfig(
             workEnabled = workEnabled,
@@ -2134,32 +2487,218 @@ class FocusSessionManager internal constructor(
     }
 
     fun isBlockShortsInFocus(): Boolean = prefs.getBoolean(KEY_BLOCK_SHORTS_IN_FOCUS, true)
-    fun setBlockShortsInFocus(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BLOCK_SHORTS_IN_FOCUS, enabled).commit()
-        _blockShortsInFocusFlow.value = enabled
-    }
+    fun setBlockShortsInFocus(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_BLOCK_SHORTS_IN_FOCUS, _blockShortsInFocusFlow, enabled)
 
     fun isBlockYtHomeFeed(): Boolean = prefs.getBoolean(KEY_BLOCK_YT_HOME, false)
-    fun setBlockYtHomeFeed(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BLOCK_YT_HOME, enabled).commit()
-        _blockYtHomeFeedFlow.value = enabled
-    }
+    fun setBlockYtHomeFeed(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_BLOCK_YT_HOME, _blockYtHomeFeedFlow, enabled)
 
     fun isBlockIgExplore(): Boolean = prefs.getBoolean(KEY_BLOCK_IG_EXPLORE, true)
-    fun setBlockIgExplore(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BLOCK_IG_EXPLORE, enabled).commit()
-        _blockIgExploreFlow.value = enabled
-    }
+    fun setBlockIgExplore(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_BLOCK_IG_EXPLORE, _blockIgExploreFlow, enabled)
 
     fun isBlockSocialAlgoFeeds(): Boolean = prefs.getBoolean(KEY_BLOCK_SOCIAL_ALGO, true)
-    fun setBlockSocialAlgoFeeds(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BLOCK_SOCIAL_ALGO, enabled).commit()
-        _blockSocialFeedsFlow.value = enabled
-    }
+    fun setBlockSocialAlgoFeeds(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_BLOCK_SOCIAL_ALGO, _blockSocialFeedsFlow, enabled)
 
     fun getBlockedDomains(): Set<String> {
         return prefs.getStringSet(KEY_BLOCKED_DOMAINS, null)?.toSet()
-            ?: setOf("reddit.com", "x.com", "instagram.com", "tiktok.com")
+            ?: setOf("youtube.com", "youtu.be", "reddit.com", "x.com", "instagram.com", "tiktok.com")
+    }
+
+    fun isAutoSyncBlockedAppsToWebEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_SYNC_APP_WEB_BLOCKS, true)
+
+    fun setAutoSyncBlockedAppsToWebEnabled(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_AUTO_SYNC_APP_WEB_BLOCKS, _autoSyncAppWebBlocksFlow, enabled)
+
+    /**
+     * Returns user-configured blocked domains plus automatic web mirrors (youtube.com,
+     * instagram.com, netflix.com, etc.) whenever the corresponding native app is blocked.
+     */
+    fun getEffectiveBlockedDomains(includeBlockedAppWebsites: Boolean): Set<String> {
+        val result = getBlockedDomains().toMutableSet()
+        if (includeBlockedAppWebsites && isAutoSyncBlockedAppsToWebEnabled()) {
+            for (rule in DISTRACTION_CATALOG) {
+                if (rule.packages.none { isAppAllowed(it) }) {
+                    result.addAll(rule.domains)
+                }
+            }
+        }
+        return result
+    }
+
+    fun isBrowserPackageName(packageName: String): Boolean {
+        val lower = packageName.lowercase()
+        return BROWSER_PACKAGE_HINTS.any { lower.contains(it) }
+    }
+
+    fun isPreDecidedDistractionPackage(packageName: String): Boolean {
+        val lower = packageName.lowercase()
+        return DISTRACTION_CATALOG.any { rule -> rule.packages.contains(lower) } ||
+            lower.contains("instagram") ||
+            lower.contains("youtube") ||
+            lower.contains("netflix") ||
+            lower.contains("hotstar") ||
+            lower.contains("primevideo") ||
+            lower.contains("reddit") ||
+            lower.contains("twitter") ||
+            lower.contains("tiktok") ||
+            lower.contains("facebook") ||
+            lower.contains("snapchat") ||
+            lower.contains("twitch") ||
+            lower.contains("pinterest") ||
+            lower.contains("jiocinema") ||
+            lower.contains("sonyliv") ||
+            lower == "com.zhiliaoapp.musically" ||
+            lower == "com.ss.android.ugc.trill"
+    }
+
+    private fun isProtectedSystemOrUtilityForDomainSync(packageName: String): Boolean {
+        return packageName == selfPackageName ||
+            isDialerOrEmergencyPackage(packageName) ||
+            isSystemFrameworkOrInputService(packageName) ||
+            isBankingOrUpiPackage(packageName) ||
+            isBrowserPackageName(packageName)
+    }
+
+    /**
+     * Matches an Android package to any blocked domain (both curated pairs like reddit.com <-> Reddit,
+     * youtube.com <-> YouTube, netflix.com <-> Netflix and dynamically added domains like crunchyroll.com).
+     */
+    fun findMatchingBlockedDomainForPackage(
+        packageName: String,
+        blockedDomains: Collection<String> = getBlockedDomains()
+    ): String? {
+        val lowerPkg = packageName.lowercase().trim()
+        if (lowerPkg.isEmpty() || isProtectedSystemOrUtilityForDomainSync(lowerPkg)) return null
+
+        val normalizedBlocked = blockedDomains.map { normalizeDomain(it) }.filter { it.isNotEmpty() }
+        if (normalizedBlocked.isEmpty()) return null
+
+        for (rule in DISTRACTION_CATALOG) {
+            if (rule.packages.contains(lowerPkg)) {
+                val hit = rule.domains.firstOrNull { d ->
+                    normalizedBlocked.any { blocked -> blocked == d || blocked.endsWith(".$d") || d.endsWith(".$blocked") }
+                }
+                if (hit != null) return hit
+            }
+        }
+
+        val pkgTokens = lowerPkg.split(".").toSet()
+        for (domain in normalizedBlocked) {
+            val core = domain.substringBefore(".")
+            if (core.length >= 4 && !GENERIC_DOMAIN_TOKENS.contains(core) && pkgTokens.contains(core)) {
+                return domain
+            }
+        }
+        return null
+    }
+
+    /**
+     * Enforces website->app sync in Focus, Ultra, and Normal modes so blocking reddit.com or netflix.com
+     * also blocks the native app; Holiday and Travel modes relax hard domain-to-app blocks.
+     */
+    fun getDomainBlockingAppReason(packageName: String): String? {
+        if (isHolidayToday() || isTravelModeActive()) return null
+        if (!isAutoSyncBlockedAppsToWebEnabled()) return null
+        if (!shouldBlockApps() && !isAlwaysBlockDomainsEnabled()) return null
+        if (isAppAllowed(packageName)) return null
+        if (isUltraFocusActive() && isUltraFocusTransitActive() && isTransitEssentialApp(packageName)) return null
+        return findMatchingBlockedDomainForPackage(packageName)
+    }
+
+    fun getNormalModeAppCapMinutes(): Int =
+        prefs.getInt(KEY_NORMAL_MODE_APP_CAP_MINUTES, DEFAULT_NORMAL_MODE_APP_CAP_MINUTES).coerceIn(0, 120)
+
+    fun setNormalModeAppCapMinutes(minutes: Int): Boolean {
+        val clamped = minutes.coerceIn(0, 120)
+        if ((clamped == 0 || clamped > getNormalModeAppCapMinutes()) && isSecurityLockActive()) {
+            return false
+        }
+        prefs.edit().putInt(KEY_NORMAL_MODE_APP_CAP_MINUTES, clamped).commit()
+        _normalModeAppCapMinutesFlow.value = clamped
+        return true
+    }
+
+    fun isAntiUninstallGuardEnabled(): Boolean = prefs.getBoolean(KEY_ANTI_UNINSTALL_GUARD, true)
+
+    fun setAntiUninstallGuardEnabled(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_ANTI_UNINSTALL_GUARD, _antiUninstallGuardFlow, enabled)
+
+    /**
+     * Discovers pre-decided distracting apps (plus apps matching custom blocked websites) installed on
+     * the device and summarizes how Focus, Normal (20m quick-use), and Holiday/Travel handle each.
+     */
+    fun getDetectedDistractionAppsOnDevice(
+        installedEntries: List<Pair<String, String>>? = null
+    ): List<DetectedDistractionApp> {
+        val sourceApps: List<Pair<String, String>> = installedEntries ?: run {
+            val pm = context?.packageManager ?: return emptyList()
+            try {
+                pm.getInstalledApplications(0)
+                    .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
+                    .map { appInfo ->
+                        val label = try {
+                            pm.getApplicationLabel(appInfo).toString()
+                        } catch (_: Exception) {
+                            appInfo.packageName
+                        }
+                        appInfo.packageName to label
+                    }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        val isRelaxed = isHolidayToday() || isTravelModeActive()
+        val blockedDomains = getBlockedDomains()
+        val normalCap = getNormalModeAppCapMinutes()
+        val results = mutableListOf<DetectedDistractionApp>()
+        val seen = mutableSetOf<String>()
+
+        for ((pkg, rawLabel) in sourceApps) {
+            if (!seen.add(pkg)) continue
+            if (isProtectedSystemOrUtilityForDomainSync(pkg)) continue
+            val matchedSite = findMatchingBlockedDomainForPackage(pkg, blockedDomains)
+            val isPreDecided = isPreDecidedDistractionPackage(pkg)
+            if (!isPreDecided && matchedSite == null) continue
+
+            val rule = DISTRACTION_CATALOG.firstOrNull { it.packages.contains(pkg.lowercase()) }
+            val appName = resolveAppName(pkg, rawLabel.ifBlank { rule?.label ?: pkg })
+            val category = rule?.category ?: if (matchedSite != null) "Site Sync ($matchedSite)" else "Distraction"
+            val allowed = isAppAllowed(pkg)
+            val effectiveCap = getEffectiveAppDailyCap(pkg)
+            val remainingMins = effectiveCap?.maxMinutesPerDay?.takeIf { it > 0 }?.let { maxM ->
+                (maxM - getAppTodayUsage(pkg).minutes).coerceAtLeast(0)
+            }
+
+            val hardBlockedNow = !isRelaxed && !allowed && (shouldBlockApps() || (isAlwaysBlockDomainsEnabled() && isAutoSyncBlockedAppsToWebEnabled() && matchedSite != null))
+            val statusLabel = when {
+                isRelaxed -> "Relaxed in Holiday/Travel"
+                allowed -> "Allowed in Focus"
+                hardBlockedNow && matchedSite != null -> "Blocked (Web + App: $matchedSite)"
+                hardBlockedNow -> "Blocked in Focus & Ultra"
+                effectiveCap != null && effectiveCap.maxMinutesPerDay > 0 -> "${effectiveCap.maxMinutesPerDay}m/day in Normal"
+                normalCap > 0 -> "${normalCap}m/day in Normal"
+                else -> "Blocked in Focus & Ultra"
+            }
+            results.add(
+                DetectedDistractionApp(
+                    packageName = pkg,
+                    appName = appName,
+                    category = category,
+                    statusLabel = statusLabel,
+                    isHardBlocked = hardBlockedNow,
+                    remainingNormalMinutes = remainingMins
+                )
+            )
+        }
+
+        return results.sortedWith(
+            compareByDescending<DetectedDistractionApp> { it.isHardBlocked }
+                .thenBy { it.appName.lowercase() }
+        )
     }
 
     fun addBlockedDomain(rawInput: String): Boolean {
@@ -2171,17 +2710,27 @@ class FocusSessionManager internal constructor(
         return true
     }
 
-    fun removeBlockedDomain(domain: String) {
+    fun removeBlockedDomain(domain: String): Boolean {
+        if (isSecurityLockActive()) {
+            return false
+        }
         val updated = getBlockedDomains().toMutableSet().apply { remove(domain) }
         prefs.edit().putStringSet(KEY_BLOCKED_DOMAINS, HashSet(updated)).commit()
         _blockedDomainsFlow.value = updated
+        return true
     }
 
-    fun isAlwaysBlockDomainsEnabled(): Boolean = prefs.getBoolean(KEY_ALWAYS_BLOCK_DOMAINS, false)
-    fun setAlwaysBlockDomainsEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_ALWAYS_BLOCK_DOMAINS, enabled).commit()
-        _alwaysBlockDomainsFlow.value = enabled
-    }
+    fun isAlwaysBlockDomainsEnabled(): Boolean = prefs.getBoolean(KEY_ALWAYS_BLOCK_DOMAINS, true)
+    fun setAlwaysBlockDomainsEnabled(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_ALWAYS_BLOCK_DOMAINS, _alwaysBlockDomainsFlow, enabled)
+
+    fun isBlockShortsAlways(): Boolean = prefs.getBoolean(KEY_BLOCK_SHORTS_ALWAYS, true)
+    fun setBlockShortsAlways(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_BLOCK_SHORTS_ALWAYS, _blockShortsAlwaysFlow, enabled)
+
+    fun isAlwaysEnforceSurgicalFeedsEnabled(): Boolean = prefs.getBoolean(KEY_ALWAYS_ENFORCE_SURGICAL_FEEDS, true)
+    fun setAlwaysEnforceSurgicalFeedsEnabled(enabled: Boolean): Boolean =
+        updateLockedFilterBoolean(KEY_ALWAYS_ENFORCE_SURGICAL_FEEDS, _alwaysEnforceSurgicalFeedsFlow, enabled)
 
     private fun normalizeDomain(raw: String): String {
         return raw.trim()
@@ -2191,6 +2740,9 @@ class FocusSessionManager internal constructor(
             .removePrefix("www.")
             .substringBefore("/")
             .substringBefore("?")
+            .substringBefore("#")
+            .substringBefore(":")
+            .trimEnd('.')
             .trim()
     }
 
@@ -2567,18 +3119,30 @@ class FocusSessionManager internal constructor(
         _appTodayUsageFlow.value = map
     }
 
+    fun getEffectiveAppDailyCap(packageName: String): AppDailyCap? {
+        getAppDailyCap(packageName)?.let { return it }
+        if (isHolidayToday() || isTravelModeActive()) return null
+        if (isAppAllowed(packageName) || isTransitEssentialApp(packageName) || isBrowserPackageName(packageName)) {
+            return null
+        }
+        val defaultNormalCap = getNormalModeAppCapMinutes()
+        if (defaultNormalCap > 0 && isPreDecidedDistractionPackage(packageName)) {
+            return AppDailyCap(packageName, maxMinutesPerDay = defaultNormalCap, maxOpensPerDay = 0)
+        }
+        return null
+    }
+
     /**
-     * Checks whether a specific app has exceeded its everyday daily cap.
-     * Minute limits enforce both on entry and mid-use; open limits enforce on new entries
-     * so users aren't kicked out immediately upon triggering their final permitted open.
+     * Checks whether a specific app has exceeded its everyday daily cap (explicit cap or Normal
+     * Mode 20m quick-use allowance on pre-decided distraction apps). Holiday & Travel relax caps.
      */
     fun getAppDailyCapBreachReason(packageName: String, isNewEntry: Boolean = true): String? {
-        if (shouldBlockApps() || isTravelModeActive() || isEarnedScrollActive()) return null
+        if (shouldBlockApps() || isHolidayToday() || isTravelModeActive() || isEarnedScrollActive()) return null
         if (isAppAllowed(packageName) || isTransitEssentialApp(packageName)) return null
-        val cap = getAppDailyCap(packageName) ?: return null
+        val cap = getEffectiveAppDailyCap(packageName) ?: return null
         val usage = getAppTodayUsage(packageName)
         if (cap.maxMinutesPerDay > 0 && usage.minutes >= cap.maxMinutesPerDay) {
-            return "Daily time limit reached (${usage.minutes}m / ${cap.maxMinutesPerDay}m)"
+            return "Normal Mode limit reached (${usage.minutes}m / ${cap.maxMinutesPerDay}m)"
         }
         if (isNewEntry && cap.maxOpensPerDay > 0 && usage.opens >= cap.maxOpensPerDay) {
             return "Daily open limit reached (${usage.opens} / ${cap.maxOpensPerDay} opens)"
